@@ -106,6 +106,8 @@ pub enum Tick {
     Hold,
     /// Is the window on the pointer still wanted there?
     Haul,
+    /// Other windows take the colours of Smooth, now and then.
+    Chrome,
     /// Icons of what is being started hop again.
     Hop,
     Switcher,
@@ -597,7 +599,7 @@ impl App {
         a.wallpaper();
         a.power();
         let now = Instant::now();
-        for t in [Tick::Minute, Tick::Weather, Tick::Calendars, Tick::Github, Tick::Limits, Tick::Agents, Tick::Look] {
+        for t in [Tick::Minute, Tick::Weather, Tick::Calendars, Tick::Github, Tick::Limits, Tick::Agents, Tick::Look, Tick::Chrome] {
             a.at(t, now);
         }
         a.look_at_keyboard();
@@ -826,6 +828,16 @@ impl App {
             self.cancel(Tick::Line);
         }
         self.sings = sings;
+        // Colouring other windows costs a pass over them, so only while the bar is on show. With the setting off and
+        // nothing applied, there is nothing to wait for either; switched off just now, one more pass lets go.
+        let calm = self.st.cfg.look.all_windows && self.visible && !self.game;
+        if calm {
+            if !self.waiting(Tick::Chrome) {
+                self.after(Tick::Chrome, 800);
+            }
+        } else if self.waiting(Tick::Chrome) {
+            self.after(Tick::Chrome, 0);
+        }
         if self.st.cfg.bar.zone(Island::Desktops).is_none() && self.st.cfg.bar.scrolling != Scrolling::Desktops {
             self.to.desks = None;
         } else if self.to.desks.is_none() {
@@ -1175,6 +1187,22 @@ impl App {
                 self.st.blinking.retain(|_, i| blinks.on(&(i.hwnd, i.uid)));
                 self.dirty |= topic::APPS;
             }
+            Tick::Chrome => {
+                // While Smooth hides behind a game or has no bar on any screen, nobody is here to colour for.
+                // Switching the setting on or off lands here too, whichever screen is on show then.
+                if self.st.cfg.look.all_windows {
+                    if self.visible && !self.game {
+                        os::chrome::follow(&self.st.windows_style());
+                        // Explorer and Settings take dark or light from Windows, not from Smooth.
+                        os::chrome::apps_theme(Some(self.st.pal.dark));
+                        // New windows come and go; a short wait keeps them in step.
+                        self.after(Tick::Chrome, 800);
+                    }
+                } else {
+                    os::chrome::release();
+                    os::chrome::apps_theme(None);
+                }
+            }
         }
     }
 
@@ -1319,6 +1347,8 @@ impl App {
             Ev::Ending => {
                 self.screen_time();
                 self.save_now();
+                os::chrome::release();
+                os::chrome::apps_theme(None);
             }
             Ev::Call(Call::Quit) => self.quit(),
             Ev::Call(Call::Show) => self.open(What::Settings(Page::General), None, None),
@@ -3714,6 +3744,8 @@ impl App {
         smooth_platform::indicator::stop();
         self.tray_hover.end();
         self.screens.clear();
+        os::chrome::release();
+        os::chrome::apps_theme(None);
         if !self.run.trial {
             taskbar::give_back(Duration::from_secs(2));
             self.rooms.clone().follow_soon();

@@ -954,3 +954,5 @@ km/h = км/ч
 20 s = 20 с
 Auto = Авто
 Every app = Всички приложения
+Colour all windows = Colour all windows
+Title bars, Explorer and Settings follow the theme of Smooth = Title bars, Explorer and Settings follow the theme of Smooth

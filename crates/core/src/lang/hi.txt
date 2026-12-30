@@ -947,3 +947,5 @@ km/h = किमी/घं
 20 s = 20 से
 Auto = स्वतः
 Every app = सभी ऐप्स
+Colour all windows = Colour all windows
+Title bars, Explorer and Settings follow the theme of Smooth = Title bars, Explorer and Settings follow the theme of Smooth

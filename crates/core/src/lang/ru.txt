@@ -948,3 +948,5 @@ km/h = км/ч
 10 s = 10 с
 20 s = 20 с
 Auto = Авто
+Colour all windows = Раскрасить все окна
+Title bars, Explorer and Settings follow the theme of Smooth = Заголовки окон, Проводник и Параметры следуют теме Smooth

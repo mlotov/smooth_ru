@@ -949,3 +949,5 @@ km/h = km/h
 10 s = 10초
 20 s = 20초
 Auto = 자동
+Colour all windows = Colour all windows
+Title bars, Explorer and Settings follow the theme of Smooth = Title bars, Explorer and Settings follow the theme of Smooth

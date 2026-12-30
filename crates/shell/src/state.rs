@@ -1009,6 +1009,15 @@ impl State {
     pub fn today(&self) -> Date {
         Date::of(self.now)
     }
+    /// The colours borrowed from Smooth by the title bars of other windows.
+    pub fn windows_style(&self) -> os::chrome::Style {
+        let p = &self.pal;
+        let hex = |c: smooth_core::color::Color| -> u32 {
+            let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+            (q(c.r) << 16) | (q(c.g) << 8) | q(c.b)
+        };
+        os::chrome::Style { dark: p.dark, caption: hex(p.solid), text: hex(p.text), border: hex(p.solid.mix(p.text, 0.16)) }
+    }
     pub fn h24(&self) -> bool {
         use smooth_core::config::Clock;
         match self.cfg.general.clock {

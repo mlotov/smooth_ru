@@ -952,3 +952,5 @@ km/h = กม./ชม.
 20 s = 20 วินาที
 Auto = อัตโนมัติ
 Every app = ทุกแอป
+Colour all windows = Colour all windows
+Title bars, Explorer and Settings follow the theme of Smooth = Title bars, Explorer and Settings follow the theme of Smooth
