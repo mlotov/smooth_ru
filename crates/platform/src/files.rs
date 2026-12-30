@@ -103,36 +103,6 @@ fn find(dir: &str, filter: &str, max: usize) -> Result<Vec<Hit>> {
         .collect())
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn watches_a_folder_until_nobody_wants_to_know() {
-        use std::sync::mpsc::{channel, RecvTimeoutError};
-        let dir = std::env::temp_dir().join(format!("smooth-watch-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (tx, rx) = channel();
-        let watch = super::watch(&dir, move || tx.send(()).unwrap_or_default());
-        // It takes a moment until somebody looks.
-        let heard = (0..100).any(|i| {
-            std::fs::write(dir.join("a.json"), i.to_string()).unwrap();
-            rx.recv_timeout(std::time::Duration::from_millis(100)).is_ok()
-        });
-        assert!(heard);
-        drop(watch);
-        // The thread has gone, and what it had to tell with it.
-        let end = std::iter::repeat_with(|| rx.recv_timeout(std::time::Duration::from_secs(20))).find_map(|r| r.err());
-        assert_eq!(end, Some(RecvTimeoutError::Disconnected));
-        let _ = std::fs::remove_dir_all(dir);
-    }
-    #[test]
-    fn leaves_out_what_programs_keep_for_themselves() {
-        for p in [r"D:\app\node_modules\.bin\tsc.cmd", r"C:\Users\me\AppData\Local\Temp\x.txt", r"C:\repo\.git\HEAD", r"C:\py\__pycache__\a.pyc", ""] {
-            assert!(!super::of_use(p), "{p}");
-        }
-        assert!([r"C:\Users\me\Desktop\.gitignore", r"C:\Users\me\Documents\node_modules.txt"].iter().all(|p| super::of_use(p)));
-    }
-}
-
 // --- The folder panel: what is in a folder, where the usual places are, and changes to files. ---
 use crate::util::{reg_text, take, text, to_local};
 use smooth_core::files::Item;
@@ -436,5 +406,35 @@ pub fn about() -> About {
         cpu: reg_text(HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString").unwrap_or_default().trim().to_string(),
         ram_total_mb: m.ullTotalPhys / (1024 * 1024),
         ram_free_mb: m.ullAvailPhys / (1024 * 1024),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn watches_a_folder_until_nobody_wants_to_know() {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        let dir = std::env::temp_dir().join(format!("smooth-watch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, rx) = channel();
+        let watch = super::watch(&dir, move || tx.send(()).unwrap_or_default());
+        // It takes a moment until somebody looks.
+        let heard = (0..100).any(|i| {
+            std::fs::write(dir.join("a.json"), i.to_string()).unwrap();
+            rx.recv_timeout(std::time::Duration::from_millis(100)).is_ok()
+        });
+        assert!(heard);
+        drop(watch);
+        // The thread has gone, and what it had to tell with it.
+        let end = std::iter::repeat_with(|| rx.recv_timeout(std::time::Duration::from_secs(20))).find_map(|r| r.err());
+        assert_eq!(end, Some(RecvTimeoutError::Disconnected));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn leaves_out_what_programs_keep_for_themselves() {
+        for p in [r"D:\app\node_modules\.bin\tsc.cmd", r"C:\Users\me\AppData\Local\Temp\x.txt", r"C:\repo\.git\HEAD", r"C:\py\__pycache__\a.pyc", ""] {
+            assert!(!super::of_use(p), "{p}");
+        }
+        assert!([r"C:\Users\me\Desktop\.gitignore", r"C:\Users\me\Documents\node_modules.txt"].iter().all(|p| super::of_use(p)));
     }
 }
