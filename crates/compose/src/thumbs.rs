@@ -54,6 +54,22 @@ pub struct Thumbs {
     shown: Vec<Pic>,
     /// The last list applied on the current tree, including windows DWM refused to register.
     wanted: Vec<(isize, Rect)>,
+    /// The live picture of a window on its way to its icon, or out of it.
+    flight: Option<Fly>,
+}
+
+/// A window in flight: the window manager draws it straight from the real window, so it stays
+/// sharp at any DPI and needs no still picture. It follows an arbitrary rectangle, not only one
+/// that keeps the window's shape.
+struct Fly {
+    source: isize,
+    at: Rect,
+    opacity: f32,
+    radius: f32,
+    size: (f32, f32),
+    id: isize,
+    page: Option<IDCompositionVisual2>,
+    clip: Option<IDCompositionRectangleClip>,
 }
 
 struct Pic {
@@ -92,11 +108,91 @@ fn settled(tree_valid: bool, wanted: &[(isize, Rect)], list: &[(isize, Rect)]) -
 
 impl Thumbs {
     pub fn new(win: isize) -> Thumbs {
-        Thumbs { win: HWND(win as _), tree: None, shown: vec![], wanted: vec![] }
+        Thumbs { win: HWND(win as _), tree: None, shown: vec![], wanted: vec![], flight: None }
     }
     /// Whether the composition device, if created, is still valid.
     pub fn healthy(&self) -> bool {
         self.tree.as_ref().is_none_or(Tree::valid)
+    }
+    /// Draw the live picture of `source` in `at` (pixels of our window), with `opacity` 0-1 and rounded
+    /// corners of `radius` pixels. `None` lets go of it. The same window is moved, never re-added.
+    pub fn fly(&mut self, pic: Option<(isize, Rect, f32, f32)>) -> bool {
+        let Some((source, at, opacity, radius)) = pic else {
+            if let Some(f) = self.flight.take() {
+                self.drop_fly(f);
+                if let Some(t) = &self.tree {
+                    unsafe {
+                        let _ = t.dev.Commit();
+                    }
+                }
+            }
+            return true;
+        };
+        if let Some(f) = self.flight.as_mut().filter(|f| f.source == source) {
+            (f.at, f.opacity, f.radius) = (at, opacity, radius);
+            put_fly(f);
+        } else {
+            if let Some(old) = self.flight.take() {
+                self.drop_fly(old);
+            }
+            self.flight = self.add_fly(source, at, opacity, radius);
+        }
+        if let Some(t) = &self.tree {
+            unsafe {
+                let _ = t.dev.Commit();
+            }
+        }
+        self.flight.is_some()
+    }
+    fn drop_fly(&self, f: Fly) {
+        unsafe {
+            let _ = DwmUnregisterThumbnail(f.id);
+            if let (Some(v), Some(t)) = (f.page, &self.tree) {
+                let _ = t.host.RemoveVisual(&v);
+            }
+        }
+    }
+    fn add_fly(&mut self, src: isize, at: Rect, opacity: f32, radius: f32) -> Option<Fly> {
+        let win = self.win;
+        let source = HWND(src as _);
+        unsafe {
+            let plain = DwmRegisterThumbnail(win, source).ok()?;
+            let size = DwmQueryThumbnailSourceSize(plain).unwrap_or_default();
+            if size.cx <= 0 || size.cy <= 0 {
+                let _ = DwmUnregisterThumbnail(plain);
+                return None;
+            }
+            let (w, h) = (size.cx as f32, size.cy as f32);
+            let whole = RECT { left: 0, top: 0, right: size.cx, bottom: size.cy };
+            if let Some(t) = self.tree() {
+                let f = shared();
+                if let Some(f) = f {
+                    const ENABLE_3D: u32 = 0x400_0000;
+                    let p = DWM_THUMBNAIL_PROPERTIES {
+                        dwFlags: DWM_TNP_VISIBLE | DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_OPACITY | ENABLE_3D,
+                        rcDestination: whole,
+                        rcSource: whole,
+                        opacity: 255,
+                        fVisible: true.into(),
+                        ..Default::default()
+                    };
+                    let (mut v, mut id) = (std::ptr::null_mut(), 0isize);
+                    if f(win, source, 2, &p, t.dev.as_raw(), &mut v, &mut id).is_ok() && !v.is_null() {
+                        let v = IUnknown::from_raw(v);
+                        if let Ok((page, clip)) = place_fly(t, &v, w, h) {
+                            let _ = DwmUnregisterThumbnail(plain);
+                            let fly = Fly { source: src, at, opacity, radius, size: (w, h), id, page: Some(page), clip: Some(clip) };
+                            put_fly(&fly);
+                            return Some(fly);
+                        }
+                        let _ = DwmUnregisterThumbnail(id);
+                    }
+                }
+            }
+            let fly = Fly { source: src, at, opacity, radius, size: (w, h), id: plain, page: None, clip: None };
+            put_fly(&fly);
+            Some(fly)
+        }
     }
     fn tree(&mut self) -> Option<&Tree> {
         if !self.healthy() {
@@ -113,6 +209,7 @@ impl Thumbs {
     }
     /// Drop the composition device so the next preview builds a fresh one after a display or DWM reset.
     pub fn recover(&mut self) {
+        self.fly(None);
         self.clear();
         self.tree = None;
     }
@@ -259,6 +356,54 @@ impl Pic {
     }
 }
 
+fn place_fly(t: &Tree, v: &IUnknown, w: f32, h: f32) -> Result<(IDCompositionVisual2, IDCompositionRectangleClip)> {
+    unsafe {
+        let v: IDCompositionVisual2 = v.cast()?;
+        let clip = t.dev.CreateRectangleClip()?;
+        clip.SetLeft2(0.0)?;
+        clip.SetTop2(0.0)?;
+        clip.SetRight2(w)?;
+        clip.SetBottom2(h)?;
+        let page = t.dev.CreateVisual()?;
+        page.SetClip(&clip)?;
+        page.AddVisual(&v, false, None)?;
+        t.host.AddVisual(&page, false, None)?;
+        Ok((page, clip))
+    }
+}
+
+/// Put the thumbnail where the flight says, with its own scale on each axis and its opacity.
+fn put_fly(f: &Fly) {
+    let (sw, sh) = f.size;
+    let (kx, ky) = ((f.at.w.max(1.0) / sw), (f.at.h.max(1.0) / sh));
+    let opacity = f.opacity.clamp(0.0, 1.0);
+    unsafe {
+        match &f.page {
+            Some(page) => {
+                let _ = page.SetTransform2(&Matrix3x2 { M11: kx, M12: 0.0, M21: 0.0, M22: ky, M31: f.at.x, M32: f.at.y });
+                if let Some(c) = &f.clip {
+                    let q = f.radius.max(0.0) / kx.min(ky).max(0.001);
+                    let _ = c.SetTopLeftRadiusX2(q);
+                    let _ = c.SetTopLeftRadiusY2(q);
+                    let _ = c.SetTopRightRadiusX2(q);
+                    let _ = c.SetTopRightRadiusY2(q);
+                    let _ = c.SetBottomLeftRadiusX2(q);
+                    let _ = c.SetBottomLeftRadiusY2(q);
+                    let _ = c.SetBottomRightRadiusX2(q);
+                    let _ = c.SetBottomRightRadiusY2(q);
+                }
+            }
+            None => {
+                let to = RECT { left: f.at.x.round() as i32, top: f.at.y.round() as i32, right: f.at.right().round() as i32, bottom: f.at.bottom().round() as i32 };
+                let p = DWM_THUMBNAIL_PROPERTIES { dwFlags: DWM_TNP_VISIBLE | DWM_TNP_RECTDESTINATION, rcDestination: to, fVisible: true.into(), ..Default::default() };
+                let _ = DwmUpdateThumbnailProperties(f.id, &p);
+            }
+        }
+        let p = DWM_THUMBNAIL_PROPERTIES { dwFlags: DWM_TNP_OPACITY, opacity: (opacity * 255.0).round() as u8, ..Default::default() };
+        let _ = DwmUpdateThumbnailProperties(f.id, &p);
+    }
+}
+
 fn place(t: &Tree, v: &IUnknown, at: Rect, radius: f32) -> Result<IDCompositionVisual2> {
     unsafe {
         let v: IDCompositionVisual2 = v.cast()?;
@@ -286,6 +431,7 @@ fn place(t: &Tree, v: &IUnknown, at: Rect, radius: f32) -> Result<IDCompositionV
 
 impl Drop for Thumbs {
     fn drop(&mut self) {
+        self.fly(None);
         self.clear();
     }
 }

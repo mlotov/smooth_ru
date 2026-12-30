@@ -8,7 +8,7 @@ use smooth_core::tasks::Aside;
 use smooth_core::{rect, Rect};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows::core::*;
@@ -60,11 +60,14 @@ pub fn class(h: HWND) -> String {
     let n = unsafe { GetClassNameW(h, &mut b) };
     String::from_utf16_lossy(&b[..n.max(0) as usize])
 }
+/// The window Smooth itself has hidden for the length of a restore flight. It is still a real
+/// window of its program: the list and the full-screen check must go on seeing it.
+static OWN_CLOAK: AtomicIsize = AtomicIsize::new(0);
 fn cloaked(h: HWND) -> bool {
-    cloak(h) != 0
+    cloak_bits(h) != 0 && OWN_CLOAK.load(Relaxed) != id(h)
 }
 /// Why a window that says it is visible cannot be seen, or 0.
-fn cloak(h: HWND) -> u32 {
+fn cloak_bits(h: HWND) -> u32 {
     let mut v = 0u32;
     unsafe {
         let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut v as *mut _ as _, 4);
@@ -184,7 +187,7 @@ fn owner_of(h: HWND) -> Owner {
 impl Lister {
     /// Windows hides the windows of other virtual desktops, but also those of store apps it has put to sleep.
     fn away(&self, h: HWND) -> bool {
-        if cloak(h) & DWM_CLOAKED_SHELL == 0 {
+        if cloak_bits(h) & DWM_CLOAKED_SHELL == 0 {
             return false;
         }
         if self.away.borrow().contains(&id(h)) {
@@ -241,7 +244,12 @@ pub fn icon(h: isize) -> Option<Pixels> {
 }
 
 pub fn monitor_of(h: isize) -> isize {
-    id_of(unsafe { MonitorFromWindow(hwnd(h), MONITOR_DEFAULTTONEAREST) })
+    unsafe {
+        if h == 0 || !IsWindow(Some(hwnd(h))).as_bool() {
+            return 0;
+        }
+        id_of(MonitorFromWindow(hwnd(h), MONITOR_DEFAULTTONEAREST))
+    }
 }
 pub fn foreground() -> isize {
     unsafe { id(GetForegroundWindow()) }
@@ -297,6 +305,60 @@ pub fn exists(h: isize) -> bool {
 /// Out of sight, although it is still open.
 pub fn minimized(h: isize) -> bool {
     unsafe { IsIconic(hwnd(h)).as_bool() || cloaked(hwnd(h)) && set_aside(hwnd(h)) }
+}
+/// Whether Windows itself holds the window minimised, without counting the ones merely hidden.
+pub fn iconic(h: isize) -> bool {
+    unsafe { h != 0 && IsIconic(hwnd(h)).as_bool() }
+}
+/// Where the visible part of a window is, on the desktop, without the invisible grab margins or the
+/// drop shadow. `None` when it has no place of its own: minimised, hidden or gone.
+pub fn frame(h: isize) -> Option<Rect> {
+    unsafe {
+        let w = hwnd(h);
+        if h == 0 || !IsWindow(Some(w)).as_bool() || IsIconic(w).as_bool() || !IsWindowVisible(w).as_bool() {
+            return None;
+        }
+        let mut q = RECT::default();
+        if DwmGetWindowAttribute(w, DWMWA_EXTENDED_FRAME_BOUNDS, &mut q as *mut _ as _, size_of::<RECT>() as u32).is_err() && GetWindowRect(w, &mut q).is_err() {
+            return None;
+        }
+        let (w_, h_) = (q.right - q.left, q.bottom - q.top);
+        (w_ > 24 && h_ > 24).then(|| rect(q.left as f32, q.top as f32, w_ as f32, h_ as f32))
+    }
+}
+/// Where a minimised window will stand when it comes back: its normal placement, screen space, or
+/// its maximised frame when it returns maximised. This is what a restoring animation grows to, so
+/// that it ends in the very rectangle the window gets.
+pub fn rest_frame(h: isize) -> Option<Rect> {
+    unsafe {
+        let w = hwnd(h);
+        if h == 0 || !IsWindow(Some(w)).as_bool() {
+            return None;
+        }
+        let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        if GetWindowPlacement(w, &mut p).is_err() {
+            return None;
+        }
+        if IsZoomed(w).as_bool() || p.flags.contains(WPF_RESTORETOMAXIMIZED) {
+            if let Some(r) = frame(h) {
+                return Some(r);
+            }
+            let m = MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if GetMonitorInfoW(m, &mut info).as_bool() {
+                let r = info.rcMonitor;
+                let (w_, h_) = (r.right - r.left, r.bottom - r.top);
+                return (w_ > 24 && h_ > 24).then(|| rect(r.left as f32, r.top as f32, w_ as f32, h_ as f32));
+            }
+        }
+        let r = p.rcNormalPosition;
+        let (w_, h_) = (r.right - r.left, r.bottom - r.top);
+        (w_ > 24 && h_ > 24).then(|| rect(r.left as f32, r.top as f32, w_ as f32, h_ as f32))
+    }
+}
+/// Whether a window is maximised: restored it fills its monitor, not its normal placement.
+pub fn maximized(h: isize) -> bool {
+    unsafe { IsZoomed(hwnd(h)).as_bool() }
 }
 /// Is it the question of Windows whether a program may run as administrator? Asked for in the background it waits minimized.
 pub fn is_consent(h: isize) -> bool {
@@ -469,6 +531,61 @@ pub fn minimize(h: isize) {
         if !ShowWindowAsync(hwnd(h), SW_MINIMIZE).as_bool() {
             let _ = PostMessageW(Some(hwnd(h)), WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0));
         }
+    }
+}
+pub fn restore(h: isize) {
+    unsafe {
+        // A program that runs as administrator does not take this from us, but it does take the command of its own menu.
+        if !ShowWindowAsync(hwnd(h), SW_RESTORE).as_bool() {
+            let _ = PostMessageW(Some(hwnd(h)), WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
+        }
+    }
+}
+/// Turn the system's own minimize and restore transition off (`off`) or on again for one window.
+/// While Smooth animates minimizing windows to their icon, the system must not draw its own flight
+/// underneath, or the two play at once and the window appears to move twice.
+pub fn transitions(h: isize, off: bool) {
+    unsafe {
+        let v = BOOL(off as i32);
+        let _ = DwmSetWindowAttribute(hwnd(h), DWMWA_TRANSITIONS_FORCEDISABLED, &v as *const _ as _, 4);
+    }
+}
+/// The same for every ordinary visible window of the other programs.
+pub fn transitions_all(off: bool) {
+    unsafe extern "system" fn set(h: HWND, l: LPARAM) -> BOOL {
+        let (me, off) = *(l.0 as *const (u32, bool));
+        if pid(h) != me && IsWindowVisible(h).as_bool() {
+            let ex = WINDOW_EX_STYLE(GetWindowLongW(h, GWL_EXSTYLE) as u32);
+            if !overlay_style(ex) {
+                let v = BOOL(off as i32);
+                let _ = DwmSetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED, &v as *const _ as _, 4);
+            }
+        }
+        true.into()
+    }
+    let arg = (unsafe { GetCurrentProcessId() }, off);
+    unsafe {
+        let _ = EnumWindows(Some(set), LPARAM(&arg as *const _ as isize));
+    }
+}
+/// Hide (or show again) a window from the composition without changing its state, so a restoring
+/// window can grow out of its icon without its final frame already standing on the desktop.
+pub fn cloak(h: isize, on: bool) -> bool {
+    if h == 0 || !on && OWN_CLOAK.load(Relaxed) != h {
+        return false;
+    }
+    if on {
+        let v = BOOL(1);
+        if unsafe { DwmSetWindowAttribute(hwnd(h), DWMWA_CLOAK, &v as *const _ as _, 4) }.is_ok() {
+            OWN_CLOAK.store(h, Relaxed);
+            return true;
+        }
+        false
+    } else {
+        let v = BOOL(0);
+        let ok = unsafe { DwmSetWindowAttribute(hwnd(h), DWMWA_CLOAK, &v as *const _ as _, 4) }.is_ok();
+        OWN_CLOAK.store(0, Relaxed);
+        ok
     }
 }
 /// Win+Up and Win+Down, for a window that has the buttons for it.
@@ -828,6 +945,10 @@ pub enum Change {
     Foreground,
     /// The window in front moved or changed size; only with `FOLLOW`.
     Moved,
+    /// A window is going into the taskbar: its handle.
+    MinimizeStart(isize, Option<Rect>),
+    /// The minimize or restore animation of a window has ended.
+    MinimizeEnd(isize),
     /// A taskbar window of Explorer was shown.
     Taskbar,
     /// A banner of Windows was put away.
@@ -885,6 +1006,9 @@ pub fn let_banner() -> bool {
 
 /// Report `Change::Moved` as well.
 pub static FOLLOW: AtomicBool = AtomicBool::new(false);
+/// Report `Change::MinimizeStart` and `Change::MinimizeEnd`: a window is going into the taskbar or
+/// coming back out of it.
+pub static ANIMATE_MIN: AtomicBool = AtomicBool::new(false);
 /// While a window is dragged it moves with every step of the mouse; this often is enough.
 const MOVES: Duration = Duration::from_millis(50);
 
@@ -935,6 +1059,8 @@ pub fn watch(post: Post<Change>) {
                 crate::taskbar::cover();
                 Change::Taskbar
             }
+            EVENT_SYSTEM_MINIMIZESTART if ANIMATE_MIN.load(Relaxed) => Change::MinimizeStart(id(h), frame(id(h))),
+            EVENT_SYSTEM_MINIMIZEEND if ANIMATE_MIN.load(Relaxed) => Change::MinimizeEnd(id(h)),
             _ => Change::List,
         };
         tell(what);

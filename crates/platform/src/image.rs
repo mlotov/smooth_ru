@@ -170,6 +170,75 @@ pub fn png(p: &Pixels) -> Result<Vec<u8>> {
     }
 }
 
+/// A window as the compositor has it, scaled down to fit `max_w` by `max_h` and keeping its shape.
+/// `None` when Windows cannot answer with a real picture (some programs give a black frame).
+pub fn capture_window(h: isize, max_w: i32, max_h: i32) -> Option<Pixels> {
+    unsafe {
+        let w = HWND(h as _);
+        if h == 0 || !IsWindow(Some(w)).as_bool() || !IsWindowVisible(w).as_bool() {
+            return None;
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(w, &mut r).is_err() {
+            return None;
+        }
+        let (w_, h_) = (r.right - r.left, r.bottom - r.top);
+        if w_ <= 0 || h_ <= 0 {
+            return None;
+        }
+        // Down to the cap, keeping the shape.
+        let k = (max_w as f32 / w_ as f32).min(max_h as f32 / h_ as f32).min(1.0);
+        let (bw, bh) = (((w_ as f32 * k).ceil() as i32).max(1), ((h_ as f32 * k).ceil() as i32).max(1));
+        let screen = GetDC(None);
+        if screen.is_invalid() {
+            return None;
+        }
+        let dc = CreateCompatibleDC(Some(screen));
+        ReleaseDC(None, screen);
+        if dc.is_invalid() {
+            return None;
+        }
+        let bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: bw, biHeight: -bh, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let bmp = match CreateDIBSection(Some(dc), &bi as *const BITMAPINFO, DIB_RGB_COLORS, &mut bits, None, 0) {
+            Ok(b) => b,
+            Err(_) => {
+                let _ = DeleteDC(dc);
+                return None;
+            }
+        };
+        let old = SelectObject(dc, bmp.into());
+        // PW_RENDERFULLCONTENT (2): the whole window, as the compositor has it.
+        // PrintWindow from user32, without the Windows crate's extra feature for it.
+        let print: Option<unsafe extern "system" fn(HWND, HDC, u32) -> BOOL> = {
+            use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+            GetModuleHandleW(w!("user32.dll")).ok().and_then(|m| GetProcAddress(m, windows::core::s!("PrintWindow")).map(|f| std::mem::transmute(f)))
+        };
+        let ok = print.is_some_and(|f| f(w, dc, 2).as_bool());
+        let _ = SelectObject(dc, old);
+        let _ = DeleteDC(dc);
+        let out = if ok && !bits.is_null() {
+            let mut bgra = vec![0u8; (bw * bh * 4) as usize];
+            std::ptr::copy_nonoverlapping(bits as *const u8, bgra.as_mut_ptr(), bgra.len());
+            // A solid black or transparent frame (some programs answer PrintWindow with one) is no
+            // picture: better no flight than a black rectangle flying across the screen.
+            let px = bgra.as_chunks::<4>().0;
+            let blank = px.first().is_none_or(|first| px.iter().all(|p| p == first));
+            (!blank).then(|| {
+                let mut p = Pixels { w: bw as u32, h: bh as u32, bgra };
+                premultiply(&mut p);
+                p
+            })
+        } else {
+            None
+        };
+        let _ = DeleteObject(bmp.into());
+        out
+    }
+}
 /// Pixels of a GDI bitmap. Frees nothing.
 pub fn from_hbitmap(b: HBITMAP) -> Option<Pixels> {
     unsafe {

@@ -196,6 +196,16 @@ pub fn hold(st: &State, ctx: Ctx, places: &mut Vec<(Island, Rect)>, i: Island, x
     places.retain_mut(|(k, r)| row.iter().find(|p| p.kind == *k).map(|p| r.x = from(p.x, r.w)).is_some());
 }
 
+/// A dragged Peek capsule, kept wholly inside the monitor with the usual margin. Sizes are in units
+/// of this monitor's interface, so mixed DPI and monitors of any size clamp the same way.
+pub fn clamp_pill(ctx: Ctx, size: (f32, f32), x: f32, y: f32) -> Rect {
+    let w = size.0.min((ctx.w - 2.0 * MARGIN).max(1.0));
+    let h = size.1.min((ctx.h - 2.0 * MARGIN).max(1.0));
+    let x = x.clamp(MARGIN, (ctx.w - w - MARGIN).max(MARGIN));
+    let y = y.clamp(MARGIN, (ctx.h - h - MARGIN).max(MARGIN));
+    rect(x, y, w, h)
+}
+
 /// As close to that place as the edges of the screen allow.
 fn within(ctx: Ctx, r: Rect) -> Rect {
     let near = |at: f32, room: f32| at.clamp(MARGIN, (room - MARGIN).max(MARGIN));
@@ -278,18 +288,18 @@ mod tests {
         let (mut ctx, mut st) = screen(1920.0, 1080.0);
         let width = |st: &State| bar::size(st, &sh, ctx, Island::Pill).0;
         let greeting = width(&st);
-        // Without words of one's own it still greets, and long ones end somewhere.
+        // Without words of one's own it shows the default clock, and long ones end somewhere.
         st.cfg.pill.at_rest = AtRest::Words;
         assert_eq!(width(&st), greeting);
         st.cfg.pill.words = "Hi".into();
         assert!(width(&st) < greeting);
         st.cfg.pill.words = "word ".repeat(200);
         assert!(width(&st) < 400.0);
-        // Until there is a forecast, the date.
+        // Until there is a forecast, it shows the default clock and date as well.
         st.cfg.pill.at_rest = AtRest::Date;
-        let date = width(&st);
+        assert!(width(&st) > 0.0);
         st.cfg.pill.at_rest = AtRest::Weather;
-        assert_eq!(width(&st), date);
+        assert_eq!(width(&st), greeting);
         st.cfg.pill.at_rest = AtRest::Dot;
         assert_eq!(width(&st), bar::PILL_H);
 

@@ -54,6 +54,19 @@ fn measure_every(on_bar: bool, opened: bool, game: bool, looks: u32) -> Option<u
     }
 }
 
+/// A window in the middle of flying to its icon, or out of it.
+#[derive(Clone, Debug)]
+pub struct Flighting {
+    pub app: String,
+    pub monitor: isize,
+    pub dir: smooth_core::flight::Dir,
+    pub started: Instant,
+    pub dur: Duration,
+    /// The window that is flying, and whether it is hidden for the length of a restore.
+    pub hwnd: isize,
+    pub cloak: bool,
+}
+
 /// Things that happen at a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tick {
@@ -69,6 +82,8 @@ pub enum Tick {
     Windows,
     /// Is anything covering a screen?
     Look,
+    /// Read the keyboard layout again.
+    Layout,
     Cover,
     /// The room for windows has changed.
     Rooms,
@@ -102,6 +117,8 @@ pub enum Tick {
     /// What was plugged in has had time to get its letter.
     Drives,
     Reveal,
+    /// One frame of a window flying to its icon, or out of it.
+    Flight,
     /// A finger has rested long enough to mean the right button.
     Hold,
     /// Is the window on the pointer still wanted there?
@@ -343,6 +360,8 @@ pub struct App {
     reached: Vec<isize>,
     /// The screen where the pointer called the bar back.
     pub revealed: Option<isize>,
+    /// How each screen's bar shows itself in Peek mode.
+    pub peek: HashMap<isize, smooth_core::peek::PeekState>,
     pub game: bool,
     /// Windows is in Xbox mode, which has no place for a taskbar.
     xbox: bool,
@@ -382,6 +401,8 @@ pub struct App {
     // What was copied; see `clips`.
     pub pasting: Option<crate::clips::Pasting>,
     pub flight: Option<crate::clips::Flight>,
+    /// The flight of a minimising or restoring window, from the event hook to the end of the way.
+    pub flighting: Option<Flighting>,
     pub shots: smooth_core::stash::ShotOffers,
     /// The Start menu of Windows; see `start`.
     pub theirs: crate::start::Theirs,
@@ -529,6 +550,7 @@ impl App {
             covered: vec![],
             reached: vec![],
             revealed: None,
+            peek: HashMap::new(),
             game: false,
             xbox: false,
             explorer: taskbar::main_bar(),
@@ -552,6 +574,7 @@ impl App {
             recent: vec![],
             pasting: None,
             flight: None,
+            flighting: None,
             shots: Default::default(),
             theirs: Default::default(),
             bubble: Default::default(),
@@ -786,9 +809,26 @@ impl App {
     fn shows(&self, which: impl Fn(Island) -> bool) -> bool {
         self.visible && self.screens.iter().any(|s| s.side == Side::Here && s.bar.iter().any(|b| which(b.0)))
     }
+    /// Whether the keyboard layout is on show anywhere: in the status island, in the idle pill, or in Windows settings.
+    fn wants_layout(&self) -> bool {
+        if !self.visible || self.game {
+            return false;
+        }
+        let shown = |p: &What| *p == What::System(SysPage::Language);
+        self.shown.panel.as_ref().is_some_and(|p| shown(&p.what))
+            || self
+                .screens
+                .iter()
+                .any(|s| s.side.shows(Island::Status) && s.bar.iter().any(|b| b.1.what == What::Island(Island::Status)) || s.side.shows(Island::Pill) && self.st.pill(s.m.id) == Pill::Idle)
+    }
     /// Start and stop whatever costs something, depending on what is on show.
     fn demand(&mut self) {
         self.media_keys();
+        if !self.wants_layout() {
+            self.cancel(Tick::Layout);
+        } else if !self.waiting(Tick::Layout) {
+            self.after(Tick::Layout, 100);
+        }
         let widget = match self.shown.panel.as_ref().map(|p| &p.what) {
             Some(What::Widget(i)) => Some(*i),
             _ => None,
@@ -987,6 +1027,7 @@ impl App {
             }
             Tick::Paste => self.go_on_pasting(),
             Tick::Land => self.land(),
+            Tick::Flight => self.tick_flight(),
             Tick::Banner => {
                 if self.banner.missed() {
                     wins::let_banner();
@@ -1024,6 +1065,12 @@ impl App {
                 }
                 self.after(Tick::Look, self.pause());
             }
+            Tick::Layout => {
+                if self.wants_layout() {
+                    self.look_at_keyboard();
+                    self.after(Tick::Layout, 100);
+                }
+            }
             Tick::Cover => taskbar::cover_again(),
             Tick::Tip => self.show_tip(),
             Tick::Peek => self.peek_now(),
@@ -1045,9 +1092,11 @@ impl App {
             Tick::Reveal => {
                 // A window may have come into the corner by now.
                 self.look_around();
-                if let Some(s) = self.screens.iter().find(|s| s.side != Side::Here && !self.covered.contains(&s.m.id) && self.at_edge(s)) {
-                    self.revealed = Some(s.m.id);
-                    self.look_around();
+                if self.st.cfg.bar.peek_mode == smooth_core::config::PeekMode::Normal {
+                    if let Some(s) = self.screens.iter().find(|s| s.side != Side::Here && !self.covered.contains(&s.m.id) && self.at_edge(s)) {
+                        self.revealed = Some(s.m.id);
+                        self.look_around();
+                    }
                 }
             }
             Tick::Hold => self.finger_held(),
@@ -1347,6 +1396,8 @@ impl App {
             Ev::Ending => {
                 self.screen_time();
                 self.save_now();
+                self.stop_window_flight();
+                wins::transitions_all(false);
                 os::chrome::release();
                 os::chrome::apps_theme(None);
             }
@@ -1433,7 +1484,8 @@ impl App {
     }
     /// See what the window in front is typed into with, if anybody can see the answer.
     pub fn look_at_keyboard(&mut self) {
-        let on = self.st.cfg.status.keyboard != Shows::Never && self.st.cfg.status.names_keyboard(&keyboard::ids());
+        let idle_pill = self.visible && !self.game && self.screens.iter().any(|s| s.side.shows(Island::Pill) && self.st.pill(s.m.id) == Pill::Idle);
+        let on = idle_pill || self.st.cfg.status.keyboard != Shows::Never && self.st.cfg.status.names_keyboard(&keyboard::ids());
         let seen = on && self.visible && !self.game;
         let two_ways = self.st.keyboard.layouts.iter().any(|l| smooth_core::keyboard::writes_two_ways(l.id));
         keys::LANGUAGE.store(seen as u8 + (seen && two_ways) as u8, Relaxed);
@@ -1516,6 +1568,121 @@ impl App {
             let _ = s.with(&self.st, self.motion, Slot::Bar(Island::Apps), |cx, s| s.page.poke(cx, id, p));
         }
     }
+    /// A window is going into the taskbar or coming back out of it. `towards_icon`: into its app's cell
+    /// on the bar of the monitor the window is on. Only when the setting asks for the icon and the app
+    /// has a cell there; otherwise nothing flies and the window does whatever the system does.
+    fn window_flight(&mut self, h: isize, towards_icon: bool, initial: Option<Rect>) {
+        if self.flighting.as_ref().is_some_and(|f| f.hwnd == h) {
+            // An interrupted flight hands the window back immediately, even if its cell disappeared.
+            self.stop_window_flight();
+            return;
+        }
+        if self.st.cfg.general.minimize_anim != smooth_core::config::MinimizeAnim::Icon || self.run.trial || self.run.hands_off {
+            return;
+        }
+        let Some(app) = self.st.owner.get(&h).cloned() else { return };
+        // A full-screen window is its own case: no flight, the system does what it does.
+        if wins::fullscreen(h).is_some() {
+            return;
+        }
+        // The monitor the window is on, not the one with the keyboard.
+        let monitor = wins::monitor_of(h);
+        if monitor == 0 || self.covered.contains(&monitor) {
+            return;
+        }
+        let Some(n) = self.screens.iter().position(|s| s.m.id == monitor) else { return };
+        // Reduced motion: no long flight at all. The window does what the system does, at once.
+        let dur = self.motion.flight();
+        if dur.is_zero() {
+            return;
+        }
+        // Where the window is now, or where it will stand when it is back.
+        let rect = initial.or_else(|| wins::frame(h)).or_else(|| wins::rest_frame(h));
+        let Some(rect) = rect else { return };
+        if self.screens[n].cell(&self.st, &app).is_none() {
+            return;
+        }
+        // One at a time: an older flight is finished and any window it hid is shown again first.
+        self.stop_window_flight();
+        let dir = if towards_icon { smooth_core::flight::Dir::ToIcon } else { smooth_core::flight::Dir::FromIcon };
+        // Minimising draws the live window by the window manager: no capture, nothing to get wrong.
+        // Restoring grows a sharp still of the restored window; if it cannot be captured, there is no
+        // flight and the window simply comes back, never a grey outline or a stretched blur.
+        let mut cloak = false;
+        let still = if towards_icon {
+            None
+        } else {
+            let shot = os::image::capture_window(h, rect.w.min(1280.0) as i32, rect.h.min(800.0) as i32).map(|p| Bitmap::new(p.w, p.h, p.bgra));
+            let Some(_) = shot else { return };
+            // Hide the real window for the short flight; it appears where the growing picture lands.
+            cloak = wins::cloak(h, true);
+            if !cloak {
+                return;
+            }
+            shot
+        };
+        let start = crate::overlay::FlightStart { id: &app, hwnd: h, dir, still: still.as_ref(), from: rect, dur };
+        if self.screens[n].begin_window_flight(&self.st, start) {
+            self.flighting = Some(Flighting { app, monitor, dir, started: Instant::now(), dur, hwnd: h, cloak });
+            self.after(Tick::Flight, 16);
+        } else if cloak {
+            wins::cloak(h, false);
+        }
+    }
+    fn minimize_started(&mut self, h: isize, initial: Option<Rect>) {
+        if self.st.wins.iter().any(|w| w.hwnd == h) || self.st.owner.contains_key(&h) {
+            self.window_flight(h, true, initial);
+        }
+    }
+    fn minimize_ended(&mut self, h: isize) {
+        // The same event comes when a window has just gone away and when it comes back. Only the
+        // second one starts a flight: a window that is still minimised is not coming back.
+        if wins::iconic(h) {
+            return;
+        }
+        if !self.st.wins.iter().any(|w| w.hwnd == h) {
+            return;
+        }
+        self.window_flight(h, false, None);
+    }
+    /// One frame of a flight: follow the icon if the bar moved under it, and end it on time.
+    fn tick_flight(&mut self) {
+        let Some(f) = self.flighting.clone() else { return };
+        if self.motion.reduced || wins::monitor_of(f.hwnd) != f.monitor || self.covered.contains(&f.monitor) {
+            self.stop_window_flight();
+            return;
+        }
+        if f.started.elapsed() >= f.dur {
+            // The window has landed in its cell: the icon gives a little hop, nothing else moves.
+            let arrived = f.dir == smooth_core::flight::Dir::ToIcon && self.screens.iter().any(|s| s.m.id == f.monitor && s.cell(&self.st, &f.app).is_some());
+            self.stop_window_flight();
+            if arrived {
+                if let Some(s) = self.screens.iter_mut().find(|s| s.m.id == f.monitor) {
+                    let _ = s.with(&self.st, self.motion, Slot::Bar(Island::Apps), |cx, s| s.page.poke(cx, &f.app, Poke::Dip));
+                }
+            }
+            return;
+        }
+        let running = self.screens.iter_mut().filter(|s| s.m.id == f.monitor).any(|s| s.tick_flights(&self.st).is_some());
+        if running {
+            self.after(Tick::Flight, 16);
+        } else {
+            self.stop_window_flight();
+        }
+    }
+    pub fn stop_window_flight(&mut self) {
+        self.cancel(Tick::Flight);
+        if let Some(f) = self.flighting.take() {
+            // A restoring window was hidden for the flight: it must always come back.
+            if f.cloak {
+                wins::cloak(f.hwnd, false);
+            }
+        }
+        for s in &mut self.screens {
+            s.end_window_flight();
+        }
+    }
+
     /// The icon hops until the app has a new window, or it takes too long.
     pub fn starts(&mut self, id: &str) {
         let had = self.open_windows(id);
@@ -1718,6 +1885,8 @@ impl App {
                 }
             }
             Msg::Windows(wins::Change::Moved) => self.after(Tick::Look, 60),
+            Msg::Windows(wins::Change::MinimizeStart(h, initial)) => self.minimize_started(h, initial),
+            Msg::Windows(wins::Change::MinimizeEnd(h)) => self.minimize_ended(h),
             Msg::Windows(wins::Change::Banner) => {
                 self.to.notes(notify::Cmd::Look);
                 if self.banner.shown(Instant::now()) {
@@ -2358,6 +2527,10 @@ impl App {
     /// Keep maximised windows off the bar, or keep an eye on whether they reach it.
     fn reserve(&mut self) {
         let c = &self.st.cfg;
+        // While Smooth animates minimizing windows to their icon, the system must not draw its own flight underneath.
+        let animate = c.general.minimize_anim == smooth_core::config::MinimizeAnim::Icon && !self.run.trial && !self.run.hands_off;
+        wins::ANIMATE_MIN.store(animate, Relaxed);
+        wins::transitions_all(animate);
         // Nothing else tells that a window was maximised by its button. A hidden bar at the top or the right has to know it
         // too, to leave the window in front its buttons.
         let follow = |h: Hide| h == Hide::Covered || h == Hide::Always && matches!(c.bar.edge, Edge::Top | Edge::Right);
@@ -2609,6 +2782,11 @@ impl App {
     }
     /// Show as much of the bar on each screen as is wanted there.
     pub fn aside(&mut self) {
+        use crate::input::Grab;
+        use smooth_core::peek::{Input, Phase as PeekPhase};
+        let now = Instant::now();
+        let pointer = self.pointer();
+        let edge = self.screens.iter().find(|s| self.at_edge(s)).map(|s| s.m.id);
         for n in 0..self.screens.len() {
             let id = self.screens[n].m.id;
             let full = if self.game { taken(&self.covered, id) } else { self.covered.contains(&id) };
@@ -2616,7 +2794,7 @@ impl App {
                 self.dirty |= topic::CLOCK;
             }
             let s = &self.screens[n];
-            let away = full || self.st.hide_on(id) == Hide::Always || self.reached.contains(&id);
+            let away = full && self.game || self.st.hide_on(id) == Hide::Always || self.reached.contains(&id);
             // It does not leave from under the pointer, except for something that is full screen.
             if away && !full && s.side == Side::Here && self.revealed.is_none() && self.near(s) {
                 self.revealed = Some(id);
@@ -2628,24 +2806,56 @@ impl App {
             let panel = self.shown.panel.as_ref().filter(|p| p.monitor == id).map(|p| in_the_middle(&p.what));
             let cargo = self.shown.cargo.as_ref().is_some_and(|c| s.concerns(c)) || self.taking.as_ref().is_some_and(|t| s.touches(t.size, t.at));
             let menu = self.shown.menu.as_ref().is_some_and(|p| p.monitor == id);
+            let picker = self.shown.picker.as_ref().is_some_and(|p| p.monitor == id);
+            let grabbing = match &self.grab {
+                Grab::None => false,
+                Grab::Press { win, .. } | Grab::App(_, win) | Grab::Start { win, .. } | Grab::Capsule { win, .. } => *win == s.input,
+                _ => panel.is_some() || util::monitor_at(pointer.0, pointer.1) == id,
+            };
+            let busy = menu || panel.is_some() || grabbing || cargo || picker;
+            // Pressing or moving the Peek capsule keeps it alone instead of pulling out the whole bar.
+            let capsule = matches!(&self.grab, Grab::Capsule { win, .. } if *win == s.input)
+                || (s.side == Side::Pill && matches!(&self.grab, Grab::Press { win, slot: Slot::Bar(Island::Pill), .. } if *win == s.input));
+            let drag = capsule || s.pill_hold;
+            let edge_here = edge == Some(id);
+            let over = self.hover.is_some_and(|(win, slot, _)| win == s.input && !matches!(slot, Slot::Bar(i) if !s.side.shows(i)));
+            let input = Input { mode: self.st.cfg.bar.peek_mode, edge: edge_here, over, busy, full, hide: self.st.cfg.bar.hide_in_fullscreen, drag };
+            let (phase, deadline) = self.peek.entry(id).or_default().update(now, input);
+            if phase == PeekPhase::Expanded && edge_here {
+                self.revealed = Some(id);
+            }
             // A screenshot preview can float above the pill while the other islands stay hidden.
             let shot = panel.is_some() && self.panel() == Some(&What::Shot);
             // Nor does the pill, while it is pointed at.
             let pointed = s.side == Side::Pill && matches!(self.hover, Some((w, Slot::Bar(Island::Pill), _)) if w == s.input);
+            let peek_away = matches!(phase, PeekPhase::Peek | PeekPhase::Hidden);
+            let revealed = phase == PeekPhase::Expanded || self.revealed == Some(id) && phase == PeekPhase::Normal;
             let side = Side::of(Scene {
-                away,
-                revealed: self.revealed == Some(id),
-                used: called || panel == Some(false) && !shot || panel.is_none() && menu,
-                middle: panel == Some(true) || cargo || s.card(&self.st).is_some() || self.shown.picker.as_ref().is_some_and(|p| p.monitor == id),
-                news: pointed || shot || self.news(id, full),
+                away: away || peek_away,
+                revealed,
+                used: called || panel == Some(false) && !shot || panel.is_none() && menu || busy && phase == PeekPhase::Expanded && !capsule,
+                middle: panel == Some(true) || cargo || s.card(&self.st).is_some() || picker,
+                news: pointed || shot || self.news(id, full) || phase == PeekPhase::Peek,
             });
-            if s.side != side {
+            let was = s.side;
+            if side != Side::Pill || !edge_here {
+                self.screens[n].pill_hold = false;
+            }
+            if was != side {
                 let from = self.along(&self.screens[n]);
+                if phase == PeekPhase::Expanded {
+                    if let Some(x) = from {
+                        self.screens[n].touched(self.motion, x);
+                    }
+                }
                 self.screens[n].step_aside(&self.st, self.motion, side, from);
                 self.dirty |= topic::CLOCK;
             }
             if pointed {
                 self.after(Tick::Look, 400);
+            }
+            if let Some(t) = deadline {
+                self.at(Tick::Reveal, t);
             }
         }
     }
@@ -3612,11 +3822,14 @@ impl App {
                 self.open(p.what, Some(p.monitor), None);
             }
         }
+        if was.general.minimize_anim != now.general.minimize_anim || self.motion.reduced {
+            self.stop_window_flight();
+        }
         let g = |c: &Config| {
             let g = &c.general;
             let hides: Vec<Hide> = self.st.displays.iter().map(|d| c.bar.hide_on(&d.key)).collect();
             let keys = (g.win_key, c.search.windows_start, g.alt_tab, g.media_keys, g.clips_key && c.feeds.clipboard, g.search_key);
-            (hides, g.replace_taskbar, keys, c.home.notifications, c.bar.reserve_space, c.bar.hide, c.bar.backing)
+            (hides, g.replace_taskbar, keys, c.home.notifications, c.bar.reserve_space, c.bar.hide, c.bar.backing, g.minimize_anim)
         };
         if g(&was) != g(&now) {
             self.take_over();
@@ -3800,6 +4013,8 @@ impl App {
     }
     fn leave(&mut self) {
         self.end_peek();
+        self.stop_window_flight();
+        wins::transitions_all(false);
         wins::let_banner();
         // From now on nobody is told that this copy is running, so another one can take its place.
         win::destroy(self.host);

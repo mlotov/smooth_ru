@@ -64,6 +64,10 @@ choice!(
     Hide { Never, Covered, Always }
 );
 choice!(
+    /// Where a minimised window flies, and where a restored one comes back from.
+    MinimizeAnim { Icon, Center }
+);
+choice!(
     /// Peek behaviour of the bar: always full, auto-hide to the pill, or pill only until the pointer returns.
     PeekMode { Normal, Auto, Peek }
 );
@@ -442,6 +446,8 @@ pub struct General {
     pub welcomed: bool,
     /// Ask GitHub for new versions.
     pub updates: bool,
+    /// Where a minimised window flies, and where a restored one comes back from.
+    pub minimize_anim: MinimizeAnim,
 }
 
 /// Alt+Tab, unless it is left to Windows.
@@ -500,6 +506,10 @@ pub struct Bar {
     /// Open panels beside the bar without moving its islands.
     pub floating_panels: bool,
     pub hide: Hide,
+    /// Peek behaviour of the bar: always full, auto-hide to the pill, or pill only.
+    pub peek_mode: PeekMode,
+    /// Hide the bar and the pill over a full-screen window.
+    pub hide_in_fullscreen: bool,
     /// The edge lights up under the pointer that calls the bar.
     pub edge_glow: bool,
     /// A thin line stays at the edge while the bar is hidden.
@@ -1118,6 +1128,7 @@ impl Default for General {
             second_calendar: Calendar::Off,
             welcomed: false,
             updates: true,
+            minimize_anim: MinimizeAnim::Icon,
         }
     }
 }
@@ -1156,6 +1167,8 @@ impl Default for Bar {
             apps_on: AppsOn::Everywhere,
             floating_panels: false,
             hide: Hide::Never,
+            peek_mode: PeekMode::Normal,
+            hide_in_fullscreen: true,
             edge_glow: true,
             line: false,
             on_alert: false,

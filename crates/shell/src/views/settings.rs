@@ -342,6 +342,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "general.calendar",
             "general.second_calendar",
             "general.replace_taskbar",
+            "general.minimize_anim",
             "games.step_aside",
             "tools.task_manager",
             "tools.file_manager",
@@ -371,6 +372,8 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "bar.apps_on",
             "bar.floating_panels",
             "bar.hide",
+            "bar.peek_mode",
+            "bar.hide_in_fullscreen",
             "bar.edge_glow",
             "bar.line",
             "bar.on_alert",
@@ -550,6 +553,12 @@ fn general(l: &mut List) {
     l.switch(tr("Start with Windows"), "", st.autostart, Act::Autostart(!st.autostart));
     l.toggle(tr("Replace the taskbar"), tr("The Windows taskbar hides while this runs"), cfg.general.replace_taskbar, |c| c.general.replace_taskbar ^= true);
     l.toggle(tr("Step aside for games"), tr("Hides the bar in full-screen games. Win and Alt+Tab follow your shortcut settings"), cfg.games.step_aside, |c| c.games.step_aside ^= true);
+    l.section(tr("Minimize and restore"));
+    l.pick(
+        tr("Windows fly to"),
+        tr("Where a minimised window goes, and where a restored one starts"),
+        picks!(cfg.general.minimize_anim, general.minimize_anim; tr("The app icon") => MinimizeAnim::Icon, tr("The middle of the screen") => MinimizeAnim::Center),
+    );
     stand_ins(l);
 }
 
@@ -688,6 +697,13 @@ fn bar(l: &mut List) {
         l.toggle(tr("Keep space for the bar"), ends, cfg.bar.reserve_space, |c| c.bar.reserve_space ^= true);
     }
     hiding_note(l, cfg.bar.hide);
+    l.section(tr("Peek mode"));
+    l.pick(
+        tr("Peek mode"),
+        tr("Normal keeps the full bar; Auto hides it to the pill after idle; Peek keeps only the pill"),
+        picks!(cfg.bar.peek_mode, bar.peek_mode; tr("Normal") => PeekMode::Normal, tr("Auto") => PeekMode::Auto, tr("Peek") => PeekMode::Peek),
+    );
+    l.toggle(tr("Hide in full-screen windows"), tr("Hides the bar and the pill over a full-screen window"), cfg.bar.hide_in_fullscreen, |c| c.bar.hide_in_fullscreen ^= true);
     if cfg.bar.hide != Hide::Never || st.choice().iter().any(|d| cfg.bar.hide_on(&d.key) != Hide::Never) {
         l.toggle(tr("Glow at the screen edge"), "", cfg.bar.edge_glow, |c| c.bar.edge_glow ^= true);
         l.toggle(tr("Thin line while hidden"), tr("Shows where the bar comes out, and turns amber when a program wants you"), cfg.bar.line, |c| c.bar.line ^= true);

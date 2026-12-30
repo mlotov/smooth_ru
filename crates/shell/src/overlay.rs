@@ -46,6 +46,41 @@ pub struct Panel {
     pub from: Rect,
 }
 
+/// The window's desktop rectangle and the app cell's screen-local rectangle, both in physical pixels of
+/// this screen. The cell comes from layout in this screen's interface units, so it is scaled only.
+fn screen_rects(from: Rect, cell: Rect, monitor_x: f32, monitor_y: f32, scale: f32) -> (Rect, Rect) {
+    (from.offset(-monitor_x, -monitor_y), cell.scale(scale))
+}
+
+/// What starts a flight of a window: which app cell, which window, which way, its picture if it is
+/// restoring, where it starts from and how long it takes.
+pub struct FlightStart<'a> {
+    pub id: &'a str,
+    pub hwnd: isize,
+    pub dir: smooth_core::flight::Dir,
+    pub still: Option<&'a Rc<Bitmap>>,
+    pub from: Rect,
+    pub dur: Duration,
+}
+
+/// A window on its way into its app cell on the bar, or out of it. Minimising, it is the live window
+/// drawn by the window manager, so it stays sharp and needs no snapshot. Restoring, it is a still of
+/// the window at full resolution, growing out of the icon to the window's own rectangle.
+struct WinFlight {
+    id: String,
+    hwnd: isize,
+    flight: smooth_core::flight::Flight,
+    started: Instant,
+    dur: Duration,
+    /// Drawn live as a window-manager thumbnail: no card, no still, no corner clip of our own.
+    live: bool,
+    root: Option<ContainerVisual>,
+    body: Option<Layer>,
+    clip: Option<CompositionRoundedRectangleGeometry>,
+    /// Where the picture was last put, so a still frame costs nothing.
+    at: Option<(Rect, f32)>,
+}
+
 /// A window taken from the bar by its picture, on its way to another place.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Cargo {
@@ -259,12 +294,20 @@ pub struct Overlay {
     fading_drags: Vec<(ContainerVisual, Instant)>,
     /// Only one screenshot can own the pill. Fading clipboard drags are independent.
     shot_flight: Option<ContainerVisual>,
+    /// A minimising or restoring window on its way between its place and its app icon.
+    win_flight: Option<WinFlight>,
     /// What is being dragged out of the stash.
     held: Option<Held>,
     region: Vec<(i32, i32, i32, i32, i32)>,
     pub side: Side,
     /// The pill is out without the others, so it takes the middle of the screen.
     alone: bool,
+    /// The temporary place of the Peek capsule, in units of this screen, and whether the pointer
+    /// holds it now. Never saved: returning to normal or expanding puts it back in the middle.
+    pub pill_at: Option<(f32, f32)>,
+    pub pill_drag: bool,
+    /// The capsule was dragged and the pointer has not left the edge since.
+    pub pill_hold: bool,
     /// What was out of sight goes to its new place unseen.
     unseen: bool,
     /// Something is full screen here, and the edge belongs to it.
@@ -348,10 +391,14 @@ impl Overlay {
             leaving: vec![],
             fading_drags: vec![],
             shot_flight: None,
+            win_flight: None,
             held: None,
             region: vec![],
             side: if covered { Side::Gone } else { Side::Here },
             alone: false,
+            pill_at: None,
+            pill_drag: false,
+            pill_hold: false,
             unseen: false,
             kept_off: covered,
             covers: false,
@@ -580,6 +627,8 @@ impl Overlay {
     /// Bring everything on this screen in line with the state.
     pub fn refresh(&mut self, st: &State, motion: Motion, shown: &Shown, dirty: u32) -> Result<()> {
         let sh = self.gfx.shared.clone();
+        // A dropped capsule that is no longer alone heads back with the panel spring.
+        let returning = self.side != Side::Pill && self.pill_at.take().is_some();
         let mine = |p: &Option<Panel>| p.clone().filter(|p| p.monitor == self.m.id);
         let (panel, menu, tip) = (mine(&shown.panel), mine(&shown.menu), mine(&shown.picker).or_else(|| mine(&shown.tip)));
         let card = self.card(st).map(|c| Panel { what: What::Note, monitor: self.m.id, from: layout::corner(st, self.ctx, c, views::size(st, &sh, self.ctx, &What::Note)) });
@@ -597,6 +646,11 @@ impl Overlay {
         if self.alone {
             if let Some(p) = places.iter_mut().find(|p| p.0 == Island::Pill) {
                 p.1 = edge.slide(p.1, layout::alone(st, self.ctx, edge.turn((p.1.w, p.1.h)).0));
+            }
+        }
+        if self.side == Side::Pill {
+            if let (Some((x, y)), Some(pill)) = (self.pill_at, places.iter_mut().find(|p| p.0 == Island::Pill)) {
+                pill.1 = layout::clamp_pill(self.ctx, (pill.1.w, pill.1.h), x, y);
             }
         }
         let held = shown.held.filter(|h| h.0 == self.m.id).map(|h| (h.1, h.2));
@@ -644,12 +698,13 @@ impl Overlay {
             match old.iter().position(|b| b.0 == *i) {
                 Some(k) => {
                     let (_, mut s) = old.remove(k);
-                    let held = held.is_some_and(|h| h.0 == *i);
+                    let held = held.is_some_and(|h| h.0 == *i) || (*i == Island::Pill && self.pill_drag);
                     let opens = matches!(s.what, What::Island(_)) && !matches!(what, What::Island(_));
                     shut |= !matches!(s.what, What::Island(_)) && matches!(what, What::Island(_));
                     // Growing swings a little, going back does not.
                     let spring = match panel {
                         _ if held || unseen => None,
+                        _ if *i == Island::Pill && returning => motion.panel(),
                         None if r.w <= s.rect.w && r.h <= s.rect.h => motion.retreat(),
                         _ => motion.panel(),
                     };
@@ -1176,6 +1231,12 @@ impl Overlay {
         let nothing = Seat { at: layout::alone(st, self.ctx, 0.0), off: st.cfg.bar.distance, ..Default::default() };
         self.island(Island::Pill).unwrap_or_else(|| self.edge.place((self.ctx.w, self.ctx.h), nothing))
     }
+    /// Where the pill sits on the bar at its home place, before Peek or a drag moved it.
+    pub fn pill_home(&self, st: &State) -> Option<Rect> {
+        let sh = self.gfx.shared.clone();
+        let mut ctx = self.ctx;
+        layout::islands(st, &sh, &mut ctx, None).into_iter().find(|p| p.0 == Island::Pill).map(|p| p.1)
+    }
 
     /// The pointer is over the apps, there on the screen in units of the interface, or no longer.
     pub fn magnify(&self, at: Option<(f32, f32)>, motion: Motion) {
@@ -1390,6 +1451,150 @@ impl Overlay {
         self.shot_flight = Some(v);
         Some(time)
     }
+    /// Where the cell of an app stands on this screen right now, in units of the interface: the
+    /// centre of its icon on the apps island. `None` when the bar is not on this screen, the app has
+    /// no cell here (hidden, more apps, another screen's own apps) or the bar is away.
+    pub fn cell(&self, _st: &State, id: &str) -> Option<Rect> {
+        if !self.side.shows(Island::Apps) || !self.side.shows(Island::Pill) {
+            return None;
+        }
+        let s = self.surface(Slot::Bar(Island::Apps))?;
+        if !matches!(s.what, What::Island(Island::Apps)) {
+            return None;
+        }
+        let sprite = s.page.sprite(id)?;
+        let mut r = sprite.r.offset(s.rect.x, s.rect.y);
+        if s.page.held() == Some(id) {
+            let (x, _) = smooth_platform::util::cursor();
+            r.x = ((x - self.m.x) as f32 - r.w * self.scale / 2.0).round() / self.scale;
+        }
+        Some(r)
+    }
+    /// Start or stop the picture of a window flying to its app cell, or out of it.
+    pub fn begin_window_flight(&mut self, st: &State, f: FlightStart<'_>) -> bool {
+        let (id, hwnd, dir, still, from, dur) = (f.id, f.hwnd, f.dir, f.still, f.from, f.dur);
+        if self.win_flight.is_some() {
+            self.end_window_flight();
+        }
+        let Some(cell) = self.cell(st, id) else { return false };
+        let k = self.scale;
+        let (win, icon) = screen_rects(from, cell, self.m.x as f32, self.m.y as f32, k);
+        let (a, b) = match dir {
+            smooth_core::flight::Dir::ToIcon => (win, icon),
+            smooth_core::flight::Dir::FromIcon => (icon, win),
+        };
+        let flight = smooth_core::flight::Flight { from: a, to: b, dir };
+        if dir == smooth_core::flight::Dir::ToIcon {
+            if !self.thumbs.fly(Some((hwnd, a, 1.0, 0.0))) {
+                return false;
+            }
+            self.win_flight = Some(WinFlight { id: id.to_string(), hwnd, flight, started: Instant::now(), dur, live: true, root: None, body: None, clip: None, at: Some((a, 1.0)) });
+            return true;
+        }
+        // A restore needs its still. Without one there is no flight: the window just comes back.
+        let Some(bm) = still else { return false };
+        let layer = match self.gfx.layer() {
+            Ok(l) => l,
+            Err(_) => return false,
+        };
+        let (pw, ph) = (win.w.clamp(1.0, 1280.0), win.h.clamp(1.0, 800.0));
+        if layer
+            .paint(pw / k, ph / k, k, |p| {
+                p.image(bm, p.area(), 8.0 / k, 1.0);
+            })
+            .is_err()
+        {
+            return false;
+        }
+        let _ = layer.stretch();
+        let root = match self.gfx.compositor.CreateContainerVisual() {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        let clip = match self.gfx.compositor.CreateRoundedRectangleGeometry() {
+            Ok(g) => g,
+            Err(_) => return false,
+        };
+        let (w, h) = (flight.from.w, flight.from.h);
+        let _ = clip.SetSize(Vector2 { X: w, Y: h });
+        let q = (8.0 * k).min(w / 2.0).min(h / 2.0);
+        let _ = clip.SetCornerRadius(Vector2 { X: q, Y: q });
+        if let Ok(c) = self.gfx.compositor.CreateGeometricClipWithGeometry(&clip) {
+            let _ = root.SetClip(&c);
+        }
+        if root.Children().and_then(|ch| ch.InsertAtTop(&layer.visual)).is_err() {
+            return false;
+        }
+        if self.panels.Children().and_then(|ch| ch.InsertAtTop(&root)).is_err() {
+            return false;
+        }
+        self.win_flight = Some(WinFlight { id: id.to_string(), hwnd, flight, started: Instant::now(), dur, live: false, root: Some(root), body: Some(layer), clip: Some(clip), at: None });
+        self.place_flight();
+        true
+    }
+    /// Put the picture where the flight says at this moment.
+    fn place_flight(&mut self) -> bool {
+        let Some(f) = self.win_flight.as_mut() else { return false };
+        let total = f.dur.as_secs_f32().max(0.001);
+        let t = (Instant::now().saturating_duration_since(f.started).as_secs_f32() / total).clamp(0.0, 1.0);
+        let (r, o) = f.flight.at(t);
+        if f.at == Some((r, o)) {
+            return true;
+        }
+        f.at = Some((r, o));
+        if f.live {
+            let hwnd = f.hwnd;
+            return self.thumbs.fly(Some((hwnd, r, o, 0.0)));
+        }
+        let (Some(root), Some(body), Some(clip)) = (&f.root, &f.body, &f.clip) else { return false };
+        let _ = root.SetOffset(Vector3 { X: r.x, Y: r.y, Z: 0.0 });
+        let _ = root.SetSize(Vector2 { X: r.w, Y: r.h });
+        let _ = clip.SetSize(Vector2 { X: r.w, Y: r.h });
+        let q = (8.0 * self.scale).min(r.w / 2.0).min(r.h / 2.0);
+        let _ = clip.SetCornerRadius(Vector2 { X: q, Y: q });
+        let _ = root.SetOpacity(o);
+        let _ = body.visual.SetSize(Vector2 { X: r.w, Y: r.h });
+        true
+    }
+    /// Called every tick: follow the icon if the bar was rearranged, stop at once if its cell is gone.
+    pub fn tick_flights(&mut self, st: &State) -> Option<Instant> {
+        let id = self.win_flight.as_ref()?.id.clone();
+        let to_icon = self.win_flight.as_ref()?.flight.dir == smooth_core::flight::Dir::ToIcon;
+        let mut cell = None;
+        if to_icon {
+            let Some(c) = self.cell(st, &id) else {
+                self.end_window_flight();
+                return None;
+            };
+            cell = Some(c.scale(self.scale));
+        }
+        let f = self.win_flight.as_mut().unwrap();
+        if let Some(c) = cell {
+            if c != f.flight.to {
+                let elapsed = f.started.elapsed().as_secs_f32() / f.dur.as_secs_f32();
+                f.flight.redirect(c, elapsed);
+            }
+        }
+        if !self.place_flight() {
+            self.end_window_flight();
+            return None;
+        }
+        Some(Instant::now() + Duration::from_millis(16))
+    }
+    pub fn end_window_flight(&mut self) {
+        if let Some(f) = self.win_flight.take() {
+            if f.live {
+                self.thumbs.fly(None);
+            }
+            if let Some(root) = &f.root {
+                let _ = self.panels.Children().and_then(|c| c.Remove(root));
+            }
+            if let Some(body) = &f.body {
+                let _ = body.visual.SetOpacity(0.0);
+            }
+        }
+    }
+
     /// Something has landed in an island: it gives way for a moment.
     pub fn land(&self, i: Island, motion: Motion) {
         if let Some(s) = self.surface(Slot::Bar(i)).filter(|_| !motion.reduced && self.side.shows(i)) {

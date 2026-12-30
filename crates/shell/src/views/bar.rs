@@ -9,7 +9,7 @@ use smooth_core::color::{Color, Palette};
 use smooth_core::config::{Ai, AtRest, Bar, Count, DateShows, Desks, Detail, DiskShows, Edge, GpuShows, Island, Marks, Meters, Percentage, Several, Showing, StartButton, Status, Symbol};
 use smooth_core::date::{countdown, minutes, Date};
 use smooth_core::feeds::Sky;
-use smooth_core::i18n::{comma, pair, plural, span, tr};
+use smooth_core::i18n::{comma, pair, plural, span, tr, weekday_short};
 use smooth_core::stash::StashKind;
 use smooth_core::usage::{seats, Plan, Window};
 use smooth_core::{rect, Rect};
@@ -1157,6 +1157,10 @@ pub fn greeting(st: &State) -> String {
         format!("{hello}{}{name}", comma())
     }
 }
+/// What the bar shows for the keyboard layout.
+fn layout_code(st: &State) -> String {
+    st.keyboard.layout().map(|l| st.keyboard.sign.unwrap_or(&l.short).to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "ENG".to_string())
+}
 /// What the pill says while nothing is going on.
 fn resting(st: &State) -> String {
     match st.cfg.pill.at_rest {
@@ -1226,6 +1230,18 @@ fn pill(f: &mut Flow, st: &State, ctx: Ctx) {
     };
     says(f, st, ctx, now, wide);
 }
+/// The default idle pill: keyboard layout, date and time, where the greeting used to be.
+fn default_pill(f: &mut Flow, st: &State) {
+    let c = f.c;
+    let day = Date::of(st.now);
+    f.gap(14.0);
+    f.sized(&layout_code(st), "ENG", 12.5, 600, c.dim);
+    f.gap(10.0);
+    f.text(&format!("{} {}", weekday_short(day.weekday()), day.d), 13.0, 400, c.dim);
+    f.gap(8.0);
+    f.sized(&st.clock(minutes(st.now)), &st.clock(20 * 60), 13.5, 600, c.text);
+    f.gap(14.0);
+}
 /// What comes up only for a moment stays as `wide` as what was there, as far as it can, so that the neighbours keep their places.
 fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
     let c = f.c;
@@ -1242,6 +1258,8 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
                 f.text(super::widgets::sky_name(w.sky), 12.5, 400, c.dim);
                 f.gap(18.0);
             }
+            (AtRest::Greeting, _) | (AtRest::Weather, None) => default_pill(f, st),
+            _ if st.cfg.pill.at_rest == AtRest::Words && st.cfg.pill.words.trim().is_empty() => default_pill(f, st),
             _ => {
                 let words = resting(st);
                 let w = f.sh.measure(&words, 13.5, 600, None).0.ceil() + 1.0;

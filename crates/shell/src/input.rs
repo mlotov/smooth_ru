@@ -44,6 +44,12 @@ pub enum Grab {
         pin: Option<Tile>,
         take: Option<u64>,
     },
+    /// The Peek capsule, held at its grab point in units of the interface.
+    Capsule {
+        win: isize,
+        x: f32,
+        y: f32,
+    },
     /// The slider and its box, and whether it is one of the thick ones.
     Slide(Slide, Rect, bool),
     Text(Field, Slot),
@@ -260,6 +266,17 @@ impl App {
                         self.dirty |= topic::TRAY;
                         self.drag_tray();
                     }
+                    (Slot::Bar(Island::Pill), _) if capsule_drag(*slot, drag.as_deref(), far, self.screens[n].side == Side::Pill) => {
+                        let (slot, place) = (*slot, *place);
+                        let Some(rect) = self.screens[n].surface(slot).map(|s| s.rect) else { return };
+                        self.hide_tip();
+                        self.squeeze(n, slot, false);
+                        self.feel(n, slot, place, None);
+                        self.point(n, None);
+                        self.grab = Grab::Capsule { win: h, x: x - rect.x, y: y - rect.y };
+                        self.screens[n].pill_drag = true;
+                        self.drag_capsule(n, x, y);
+                    }
                     (Slot::Bar(i), None) if far > ISLAND_DRAG && self.can_drag(n, *i) => {
                         let (i, place, from) = (*i, *place, along((*px, *py)));
                         self.squeeze(n, Slot::Bar(i), false);
@@ -302,12 +319,28 @@ impl App {
                 }
             }
             Grab::Island(i, grip) => self.drag_island(n, *i, at - grip),
+            Grab::Capsule { .. } => self.drag_capsule(n, x, y),
             Grab::Window | Grab::Beside => {}
             Grab::Tray => self.drag_tray(),
             Grab::Sheet(from, was) => {
                 let by = (was.0 + x - from.0, was.1 + y - from.1);
                 self.st.settings_at = self.screens[n].move_settings(&self.st, self.motion, by);
             }
+        }
+    }
+
+    /// The Peek capsule follows the pointer inside its screen; the place is only temporary.
+    fn drag_capsule(&mut self, n: usize, x: f32, y: f32) {
+        let Grab::Capsule { x: gx, y: gy, .. } = &self.grab else { return };
+        let (gx, gy) = (*gx, *gy);
+        let ctx = self.screens[n].ctx;
+        let Some(rect) = self.screens[n].surface(Slot::Bar(Island::Pill)).map(|s| s.rect) else { return };
+        let at = crate::layout::clamp_pill(ctx, (rect.w, rect.h), x - gx, y - gy);
+        self.screens[n].pill_hold = true;
+        let next = (at.x, at.y);
+        if self.screens[n].pill_at != Some(next) {
+            self.screens[n].pill_at = Some(next);
+            self.dirty |= topic::VIEW;
         }
     }
 
@@ -813,13 +846,18 @@ impl App {
                 self.squeeze(n, slot, false);
                 self.feel(n, slot, place, None);
                 let hit = self.screens[n].hit(&self.st, x, y);
-                let Some((spot, from)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r)) else { return };
+                let Some((spot, mut from)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r)) else { return };
                 // The page may have changed in the meantime; then this is a different button.
                 if hit != Some((slot, Some(place))) || spot.label != label || window_of(&spot.act) != window {
                     return;
                 }
                 if pin.is_some() && !matches!(&spot.act, Act::StartTile(t) if Some(t) == pin.as_ref()) {
                     return;
+                }
+                if slot == Slot::Bar(Island::Pill) && self.screens[n].side == Side::Pill {
+                    if let (Some(now), Some(home)) = (self.screens[n].surface(slot).map(|s| s.rect), self.screens[n].pill_home(&self.st)) {
+                        from = from.offset(home.x - now.x, home.y - now.y);
+                    }
                 }
                 let at = At { monitor, slot, from, x, y };
                 match button {
@@ -875,6 +913,10 @@ impl App {
                 self.shown.held = None;
                 self.dirty |= topic::VIEW;
             }
+            Grab::Capsule { .. } => {
+                self.screens[n].pill_drag = false;
+                self.dirty |= topic::VIEW;
+            }
             Grab::Window => self.drop_window(),
             Grab::Tray => self.drop_tray(false),
             _ => {}
@@ -910,6 +952,12 @@ impl App {
             }
             Grab::Island(..) => {
                 self.shown.held = None;
+                self.dirty |= topic::VIEW;
+            }
+            Grab::Capsule { win, .. } => {
+                if let Some(n) = self.index(win) {
+                    self.screens[n].pill_drag = false;
+                }
                 self.dirty |= topic::VIEW;
             }
             Grab::Window => {
@@ -2440,6 +2488,10 @@ fn answer(open: Option<(&What, isize)>, key: &What, here: isize, any: bool) -> A
 /// later only where there is nothing to click.
 fn clicked_again(from: (i32, i32), at: (i32, i32), since: Duration, empty: bool) -> bool {
     !pointer_moved(&mut Some(from), at) && (empty || since < Duration::from_millis(500))
+}
+
+fn capsule_drag(slot: Slot, drag: Option<&str>, far: f32, peeking: bool) -> bool {
+    slot == Slot::Bar(Island::Pill) && drag.is_none() && far > ISLAND_DRAG && peeking
 }
 
 fn pointer_moved(origin: &mut Option<(i32, i32)>, at: (i32, i32)) -> bool {

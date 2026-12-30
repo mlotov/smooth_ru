@@ -928,6 +928,14 @@ impl Page {
         Ok(DragIcon { host: self.above.clone(), layer })
     }
 
+    /// The place of a sprite on this page, in the page's own units.
+    pub fn sprite(&self, key: &str) -> Option<&Sprite> {
+        self.sprites.get(key).map(|l| &l.sprite)
+    }
+    /// Whether a sprite is being held by the pointer now.
+    pub fn held(&self) -> Option<&str> {
+        self.held.as_deref()
+    }
     pub fn levels(&self, v: &[f32; 5], time: Duration) {
         if let Some(w) = &self.wave {
             let _ = w.2.set(v, time);
