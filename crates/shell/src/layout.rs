@@ -521,6 +521,8 @@ mod tests {
         let sh = shared();
         let (mut ctx, mut st) = screen(1000.0, 900.0);
         spread(&mut st);
+        // The idle pill shows the date instead of the layout and the clock, which stay beside the pill.
+        st.cfg.pill.at_rest = AtRest::Date;
         let v = islands(&st, &sh, &mut ctx, None);
         let on = |i| v.iter().any(|x| x.0 == i);
         assert!(on(Island::ShowDesktop) && !on(Island::Cpu), "{v:?}");
@@ -565,6 +567,7 @@ mod tests {
         let sh = shared();
         for i in [Island::Cpu, Island::Ai, Island::Wallpaper] {
             let (mut ctx, mut st) = screen(1920.0, 1080.0);
+            st.cfg.pill.at_rest = AtRest::Date;
             st.cfg.bar.order = vec![Island::Apps, Island::Pill, i, Island::Status];
             let row = islands(&st, &sh, &mut ctx, None);
             // Just too narrow for the button at rest.

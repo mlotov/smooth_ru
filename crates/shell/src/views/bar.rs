@@ -653,7 +653,10 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     f.text(&degrees(st, w.temp), 13.0, 600, c.text);
                 });
             }
-            if let Some(l) = st.keyboard.layout() {
+            // When the idle pill already shows the keyboard layout, the date and the time, the status island does not
+            // repeat them: they are in one place at a time.
+            let in_pill = !f.down && st.pill(ctx.monitor) == Pill::Idle && default_rest(st);
+            if let Some(l) = st.keyboard.layout().filter(|_| !in_pill) {
                 chunk(f, tr("Keyboard language"), l.name.clone(), Some(l.name.clone()), Act::Open(What::Menu(Menu::Keyboard)), &mut |f| {
                     // As wide as the widest of them, so that the clock stays where it is.
                     let widest = st.keyboard.layouts.iter().map(|l| l.short.as_str()).max_by(|a, b| f.wide(a, 12.5, 600).total_cmp(&f.wide(b, 12.5, 600)));
@@ -708,9 +711,9 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 });
             }
             // All of a date in numbers is too long for an upright bar.
-            let date = st.bar_date(if f.down && st.cfg.status.date != DateShows::Off { DateShows::Day } else { st.cfg.status.date });
+            let date = if in_pill { String::new() } else { st.bar_date(if f.down && st.cfg.status.date != DateShows::Off { DateShows::Day } else { st.cfg.status.date }) };
             // With everything hidden there would be no island left to click on.
-            let clock = st.cfg.status.shows(Symbol::Clock) || date.is_empty() && f.x == 6.0;
+            let clock = !in_pill && (st.cfg.status.shows(Symbol::Clock) || date.is_empty() && f.x == 6.0);
             if !clock && date.is_empty() {
                 f.gap(6.0);
                 return;
@@ -1161,6 +1164,14 @@ pub fn greeting(st: &State) -> String {
 fn layout_code(st: &State) -> String {
     st.keyboard.layout().map(|l| st.keyboard.sign.unwrap_or(&l.short).to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "ENG".to_string())
 }
+/// Whether the idle pill falls back to its own keyboard layout, date and time.
+fn default_rest(st: &State) -> bool {
+    match (st.cfg.pill.at_rest, &st.weather) {
+        (AtRest::Greeting, _) | (AtRest::Weather, None) => true,
+        (AtRest::Words, _) => st.cfg.pill.words.trim().is_empty(),
+        _ => false,
+    }
+}
 /// What the pill says while nothing is going on.
 fn resting(st: &State) -> String {
     match st.cfg.pill.at_rest {
@@ -1246,6 +1257,7 @@ fn default_pill(f: &mut Flow, st: &State) {
 fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
     let c = f.c;
     match what {
+        Pill::Idle if default_rest(st) => default_pill(f, st),
         Pill::Idle => match (st.cfg.pill.at_rest, &st.weather) {
             // As round as it gets.
             (AtRest::Dot, _) => f.add(PILL_H, |ui, r| ui.p.circle(r.cx(), r.cy(), 3.5, c.accent)),
@@ -1258,8 +1270,6 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
                 f.text(super::widgets::sky_name(w.sky), 12.5, 400, c.dim);
                 f.gap(18.0);
             }
-            (AtRest::Greeting, _) | (AtRest::Weather, None) => default_pill(f, st),
-            _ if st.cfg.pill.at_rest == AtRest::Words && st.cfg.pill.words.trim().is_empty() => default_pill(f, st),
             _ => {
                 let words = resting(st);
                 let w = f.sh.measure(&words, 13.5, 600, None).0.ceil() + 1.0;
@@ -1922,10 +1932,15 @@ mod tests {
         let ctx = Ctx { apps: 0, monitor: 1, w: 1920.0, h: 1080.0 };
         st.cfg.status.date = smooth_core::config::DateShows::Off;
         st.cfg.status.hidden = vec![Symbol::Clock];
+        st.cfg.pill.at_rest = AtRest::Dot;
         let whole = size(&st, &sh, ctx, Island::Status).0;
         st.cfg.status.hidden = Symbol::ALL.to_vec();
         let time = size(&st, &sh, ctx, Island::Status).0;
         assert!(time > 40.0 && time < whole, "{time} {whole}");
+        // While the idle pill tells the time itself, the status island does not repeat it.
+        st.cfg.pill.at_rest = AtRest::Greeting;
+        let without = size(&st, &sh, ctx, Island::Status).0;
+        assert!(without < time, "{without} {time}");
     }
     #[test]
     fn a_battery_stands_out_when_something_is_up() {
