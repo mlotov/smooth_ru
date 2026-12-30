@@ -1450,6 +1450,7 @@ mod tests {
             "bar.tray_order",
             "bar.by_tray",
             "bar.tray_hidden",
+            "files.pins",
             "pill.words",
             "pill.quiet",
             "search.own",

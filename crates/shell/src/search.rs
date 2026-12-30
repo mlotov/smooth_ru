@@ -351,7 +351,7 @@ mod tests {
         let app = App { id: "notes".into(), name: "Notes".into(), target: r"C:\Notes\notes.exe".into(), remove: Remove::Entry(Default::default()), ..Default::default() };
         let h = app_hit(&st, &app, 100);
         assert_eq!(h.title, app.name);
-        assert!(h.more.iter().any(|m| matches!(&m.2, Act::Reveal(path) if path == &app.target)));
+        assert!(h.more.iter().any(|m| matches!(&m.2, Act::Browse(path) if path == r"C:\Notes")));
         assert!(h.more.iter().any(|m| matches!(&m.2, Act::Open(What::Menu(Menu::Uninstall(id))) if id == &app.id)));
     }
     #[test]
