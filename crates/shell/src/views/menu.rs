@@ -167,6 +167,23 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
             }
             v
         }
+        Menu::FileEntry(path) => {
+            let folder = std::path::Path::new(path).is_dir();
+            let mut v = vec![i(if folder { g::FOLDER } else { g::WINDOW }, tr("Open"), Act::FileOpen(path.clone()))];
+            v.push(None);
+            v.push(i(g::COPY, tr("Copy"), Act::FileCopy(path.clone())));
+            v.push(i(g::PASTE, tr("Cut"), Act::FileCut(path.clone())));
+            v.push(i(g::EDIT, tr("Rename"), Act::FileRename(path.clone())));
+            if folder {
+                let pinned = st.cfg.files.pins.iter().any(|p| p.eq_ignore_ascii_case(path));
+                v.push(i(if pinned { g::UNPIN } else { g::PIN }, if pinned { tr("Remove from quick access") } else { tr("Pin to quick access") }, Act::FilePin(path.clone())));
+            }
+            v.push(i(g::INFO, tr("Properties"), Act::FileDetails(path.clone())));
+            v.push(None);
+            v.push(i(g::COPY, tr("Copy the path"), Act::Copy(path.clone())));
+            v.push(bad(g::DELETE, tr("Delete"), Act::FileDelete(path.clone())));
+            v
+        }
         Menu::Bar => {
             let mut v = vec![];
             if st.update.newer().is_some() {

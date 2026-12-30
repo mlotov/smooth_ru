@@ -1981,6 +1981,44 @@ impl App {
                 self.say(tr("The settings are loaded"), "");
             }
             Msg::Picked(p) => self.picked(p),
+            Msg::Dir(path, r) => {
+                if self.st.files.path.eq_ignore_ascii_case(&path) {
+                    self.st.files.loading = false;
+                    match r {
+                        Ok(v) => {
+                            self.st.files.items = v;
+                            self.st.files.error = None;
+                        }
+                        Err(e) => {
+                            self.st.files.items.clear();
+                            self.st.files.error = Some(e);
+                        }
+                    }
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Msg::Places(places, drives) => {
+                self.st.files.places = places;
+                self.st.files.drives = drives;
+                self.dirty |= topic::VIEW;
+            }
+            Msg::FsDone(r) => {
+                match r {
+                    Ok(()) => {
+                        if self.st.files.clip.as_ref().is_some_and(|c| c.cut) {
+                            self.st.files.clip = None;
+                        }
+                        if let Some(d) = &self.st.files.details {
+                            if !std::path::Path::new(&d.path).exists() {
+                                self.st.files.details = None;
+                            }
+                        }
+                        self.reload_files();
+                    }
+                    Err(e) => self.say(tr("Files"), &e),
+                }
+                self.dirty |= topic::VIEW;
+            }
             Msg::Drives(d) => {
                 if self.st.drives != d {
                     self.st.drives = d;
@@ -2874,6 +2912,32 @@ impl App {
                 self.st.autostart = crate::install::autostart();
                 self.st.claude_ready = crate::install::claude_ready();
             }
+            What::Files => {
+                self.st.drafts.insert(Field::FileSearch, TextBox::default());
+                self.st.files.editing = None;
+                self.st.files.details = None;
+                if self.st.files.path.is_empty() {
+                    let home = os::files::known("home").unwrap_or_else(|| "C:\\".into());
+                    self.st.files.path = home;
+                    self.reload_files();
+                } else {
+                    self.reload_files();
+                }
+                jobs::places(&self.link);
+            }
+            What::System(p) => {
+                self.st.winset = os::system::settings();
+                self.st.about = os::files::about();
+                self.st.drafts.insert(Field::SysSearch, TextBox::default());
+                self.st.drafts.insert(Field::Name, TextBox::new(&self.st.cfg.general.name));
+                self.st.autostart = crate::install::autostart();
+                self.st.mode = power::mode();
+                self.st.plans = power::plans();
+                self.ask_keyboard(keyboard::Ask::Look(wins::foreground()));
+                if matches!(p, SysPage::Apps) {
+                    self.refresh_apps();
+                }
+            }
             _ => {}
         }
     }
@@ -2899,6 +2963,9 @@ impl App {
         self.st.start_folder = None;
         self.forget_password();
         self.st.only = None;
+        self.st.files.editing = None;
+        self.st.drafts.remove(&Field::FileSearch);
+        self.st.drafts.remove(&Field::SysSearch);
         if matches!(p.what, What::Welcome(_)) && !self.st.cfg.general.welcomed {
             self.set(|c| c.general.welcomed = true);
         }

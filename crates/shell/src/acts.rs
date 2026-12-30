@@ -17,7 +17,7 @@ use smooth_core::stash::StashKind;
 use smooth_core::store::{OwnEvent, Todo};
 use smooth_core::toast::Click;
 use smooth_core::{feeds, quickadd, rect, Rect};
-use smooth_platform::{apps, audio, clipboard, desks, media, net, notify, power, stats, taskbar, tray, util, vault, wallpaper, wins};
+use smooth_platform::{apps, audio, clipboard, desks, media, net, notify, power, stats, system, taskbar, tray, util, vault, wallpaper, wins};
 use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT;
 
@@ -63,6 +63,22 @@ fn brings_nothing(a: &Act) -> bool {
             | Act::Only(_)
             | Act::RestartExplorer
             | Act::Keyboard(_)
+            | Act::NextLayout
+            | Act::Browse(_)
+            | Act::FileBack
+            | Act::FileForward
+            | Act::FileUp
+            | Act::FileSort(_)
+            | Act::FileView
+            | Act::FileRefresh
+            | Act::FileDetails(_)
+            | Act::FilePin(_)
+            | Act::FileCopy(_)
+            | Act::FileCut(_)
+            | Act::FilePaste
+            | Act::FileDelete(_)
+            | Act::FileCancel
+            | Act::Win(_)
     )
 }
 
@@ -759,6 +775,137 @@ impl App {
                 crate::pick::colour(&self.link);
             }
             Act::Quit => self.quit(),
+            Act::NextLayout => self.next_layout(1),
+            Act::Browse(p) => {
+                if self.panel() != Some(&What::Files) {
+                    self.open(What::Files, Some(at.monitor), None);
+                }
+                self.browse(p);
+            }
+            Act::FileBack => {
+                let cur = self.st.files.path.clone();
+                if let Some(to) = self.st.files.history.back(&cur) {
+                    self.show_dir(to);
+                }
+            }
+            Act::FileForward => {
+                let cur = self.st.files.path.clone();
+                if let Some(to) = self.st.files.history.forward(&cur) {
+                    self.show_dir(to);
+                }
+            }
+            Act::FileUp => {
+                if let Some(to) = smooth_core::files::parent(&self.st.files.path) {
+                    self.browse(to);
+                }
+            }
+            Act::FileSort(s) => {
+                if self.st.files.sort == s {
+                    self.st.files.asc ^= true;
+                } else {
+                    (self.st.files.sort, self.st.files.asc) = (s, true);
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::FileView => {
+                self.st.files.grid ^= true;
+                self.dirty |= topic::VIEW;
+            }
+            Act::FileRefresh => self.reload_files(),
+            Act::FileNew => {
+                let dir = self.st.files.path.clone();
+                if !dir.is_empty() {
+                    self.st.files.editing = Some(FileEdit { create: true, path: dir });
+                    self.set_field(Some(Field::FileName));
+                    self.st.drafts.insert(Field::FileName, TextBox::new(tr("New folder")));
+                    if let Some(t) = self.st.drafts.get_mut(&Field::FileName) {
+                        t.select_all();
+                    }
+                    self.dirty |= topic::EDIT | topic::VIEW;
+                }
+            }
+            Act::FileOpen(p) => {
+                if std::path::Path::new(&p).is_dir() {
+                    self.browse(p);
+                } else {
+                    self.st.files.details = self.file_item(&p);
+                    util::thread("open", move || {
+                        util::open(&p);
+                    });
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Act::FileDetails(p) => {
+                let same = self.st.files.details.as_ref().is_some_and(|d| d.path.eq_ignore_ascii_case(&p));
+                self.st.files.details = if same { None } else { self.file_item(&p) };
+                self.dirty |= topic::VIEW;
+            }
+            Act::FilePin(p) => {
+                let has = self.st.cfg.files.pins.iter().any(|x| x.eq_ignore_ascii_case(&p));
+                self.set(|c| {
+                    if has {
+                        c.files.pins.retain(|x| !x.eq_ignore_ascii_case(&p));
+                    } else {
+                        c.files.pins.push(p.clone());
+                    }
+                });
+            }
+            Act::FileCopy(p) => {
+                self.st.files.clip = Some(FileClip { cut: false, paths: vec![p] });
+                self.dirty |= topic::VIEW;
+            }
+            Act::FileCut(p) => {
+                self.st.files.clip = Some(FileClip { cut: true, paths: vec![p] });
+                self.dirty |= topic::VIEW;
+            }
+            Act::FilePaste => {
+                if let Some(c) = self.st.files.clip.clone() {
+                    let dest = self.st.files.path.clone();
+                    if !dest.is_empty() {
+                        let op = if c.cut { jobs::FsOp::Move { paths: c.paths, dest } } else { jobs::FsOp::Copy { paths: c.paths, dest } };
+                        jobs::fs(&self.link, op);
+                    }
+                }
+            }
+            Act::FileRename(p) => {
+                let name = std::path::Path::new(&p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.st.files.editing = Some(FileEdit { create: false, path: p });
+                self.set_field(Some(Field::FileName));
+                self.st.drafts.insert(Field::FileName, TextBox::new(&name));
+                if let Some(t) = self.st.drafts.get_mut(&Field::FileName) {
+                    t.select_all();
+                }
+                self.dirty |= topic::EDIT | topic::VIEW;
+            }
+            Act::FileDelete(p) => {
+                if self.st.files.details.as_ref().is_some_and(|d| d.path.eq_ignore_ascii_case(&p)) {
+                    self.st.files.details = None;
+                }
+                jobs::fs(&self.link, jobs::FsOp::Delete { paths: vec![p] });
+            }
+            Act::FileCancel => {
+                self.st.files.editing = None;
+                self.set_field(None);
+                self.dirty |= topic::VIEW;
+            }
+            Act::Win(w) => {
+                let s = self.st.winset;
+                match w {
+                    WinSet::Dark => system::set_dark(!s.dark),
+                    WinSet::Transparency => system::set_transparency(!s.transparency),
+                    WinSet::Animations => system::set_animations(!s.animations),
+                    WinSet::HiddenFiles => system::set_hidden_files(!s.hidden_files),
+                    WinSet::SystemFiles => system::set_system_files(!s.system_files),
+                    WinSet::Extensions => system::set_extensions(!s.extensions),
+                }
+                self.st.winset = system::settings();
+                self.st.look = util::system_look();
+                self.look();
+                if matches!(w, WinSet::Dark | WinSet::Transparency) {
+                    self.restyle();
+                }
+                self.dirty = topic::ALL;
+            }
             Act::RestartExplorer => util::thread("explorer", || {
                 let mut pids: Vec<u32> = taskbar::explorer_bars().into_iter().map(wins::pid).collect();
                 pids.dedup();
@@ -775,6 +922,46 @@ impl App {
         if done {
             self.leave_menu();
         }
+    }
+
+    /// The entry of the file panel for a path, if it is in the folder that is open.
+    fn file_item(&self, path: &str) -> Option<smooth_core::files::Item> {
+        self.st.files.items.iter().find(|i| i.path.eq_ignore_ascii_case(path)).cloned()
+    }
+    /// Read the folder that is open again.
+    pub fn reload_files(&mut self) {
+        let p = self.st.files.path.clone();
+        if !p.is_empty() {
+            self.st.files.loading = true;
+            jobs::list_dir(&self.link, p);
+        }
+        self.dirty |= topic::VIEW;
+    }
+    /// Show a folder without touching the history.
+    pub fn show_dir(&mut self, to: String) {
+        self.st.files.path = to.clone();
+        self.st.files.items.clear();
+        self.st.files.loading = true;
+        self.st.files.error = None;
+        self.st.files.editing = None;
+        self.st.files.details = None;
+        self.st.drafts.remove(&Field::FileSearch);
+        self.set_field(None);
+        jobs::list_dir(&self.link, to);
+        self.dirty |= topic::VIEW;
+    }
+    /// Go to a folder in the file panel, remembering where it came from.
+    pub fn browse(&mut self, to: String) {
+        if to.is_empty() {
+            return;
+        }
+        let from = self.st.files.path.clone();
+        if from.eq_ignore_ascii_case(&to) {
+            self.reload_files();
+            return;
+        }
+        self.st.files.history.go(&from, &to);
+        self.show_dir(to);
     }
 
     pub fn windows_of(&self, id: &str, monitor: isize) -> Vec<isize> {
@@ -1002,8 +1189,19 @@ impl App {
             a.dirty |= topic::EDIT;
         };
         match f {
-            Field::Search | Field::Filter | Field::Clips | Field::Find => {}
+            Field::Search | Field::Filter | Field::Clips | Field::Find | Field::FileSearch | Field::SysSearch => {}
             Field::FolderName => self.set_field(None),
+            Field::FileName => {
+                let Some(edit) = self.st.files.editing.take() else { return };
+                self.set_field(None);
+                self.dirty |= topic::VIEW;
+                if edit.create {
+                    let name = if text.is_empty() { tr("New folder").to_string() } else { text };
+                    jobs::fs(&self.link, jobs::FsOp::MakeDir { dir: edit.path, name });
+                } else if !text.is_empty() {
+                    jobs::fs(&self.link, jobs::FsOp::Rename { path: edit.path, name: text });
+                }
+            }
             Field::Todo | Field::Agenda => {
                 let today = self.st.today();
                 // On another day's page a day has to be named only to mean a different one.

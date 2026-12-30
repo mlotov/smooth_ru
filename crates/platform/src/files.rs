@@ -132,3 +132,309 @@ mod tests {
         assert!([r"C:\Users\me\Desktop\.gitignore", r"C:\Users\me\Documents\node_modules.txt"].iter().all(|p| super::of_use(p)));
     }
 }
+
+// --- The folder panel: what is in a folder, where the usual places are, and changes to files. ---
+use crate::util::{reg_text, take, text, to_local};
+use smooth_core::files::Item;
+use std::os::windows::fs::MetadataExt;
+use std::path::Path;
+use windows::Win32::Storage::FileSystem::*;
+use windows::Win32::UI::Shell::*;
+
+/// What is in a folder: files and folders alike, hidden ones included.
+pub fn list(dir: &str) -> Result<Vec<Item>> {
+    let mut out = vec![];
+    for e in std::fs::read_dir(dir)? {
+        let Ok(e) = e else { continue };
+        let Ok(m) = e.metadata() else { continue };
+        let name = e.file_name().to_string_lossy().into_owned();
+        out.push(Item {
+            path: e.path().to_string_lossy().into_owned(),
+            name,
+            folder: m.is_dir(),
+            size: if m.is_dir() { 0 } else { m.len() },
+            modified: m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| to_local(d.as_secs() as i64)).unwrap_or(0),
+            hidden: m.file_attributes() & 2 != 0,
+        });
+    }
+    Ok(out)
+}
+
+/// A usual folder of Windows, by a name of our own.
+pub fn known(which: &str) -> Option<String> {
+    let id = match which {
+        "home" => &FOLDERID_Profile,
+        "desktop" => &FOLDERID_Desktop,
+        "documents" => &FOLDERID_Documents,
+        "downloads" => &FOLDERID_Downloads,
+        "pictures" => &FOLDERID_Pictures,
+        "music" => &FOLDERID_Music,
+        "videos" => &FOLDERID_Videos,
+        _ => return None,
+    };
+    unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok().map(take).filter(|p| !p.is_empty()) }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Drive {
+    pub path: String,
+    /// Letter, as `C`.
+    pub letter: char,
+    pub label: String,
+    pub total: u64,
+    pub free: u64,
+    pub removable: bool,
+}
+
+/// Fixed and removable drives that are ready to be used.
+pub fn drives() -> Vec<Drive> {
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_FIXED: u32 = 3;
+    let mask = unsafe { GetLogicalDrives() };
+    let mut out = vec![];
+    for i in 0..26u32 {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        let letter = char::from(b'A' + i as u8);
+        let path = format!("{letter}:\\");
+        let kind = unsafe { GetDriveTypeW(&HSTRING::from(&path)) };
+        if kind != DRIVE_FIXED && kind != DRIVE_REMOVABLE {
+            continue;
+        }
+        let (mut total, mut free) = (0u64, 0u64);
+        if unsafe { GetDiskFreeSpaceExW(&HSTRING::from(&path), None, Some(&mut total), Some(&mut free)) }.is_err() {
+            // An empty card reader is not a place to go.
+            continue;
+        }
+        let mut buf = [0u16; 261];
+        let label = unsafe { GetVolumeInformationW(&HSTRING::from(&path), Some(&mut buf), None, None, None, None) }.map(|_| text(&buf)).unwrap_or_default();
+        out.push(Drive { path, letter, label, total, free, removable: kind == DRIVE_REMOVABLE });
+    }
+    out
+}
+
+/// Characters that cannot be part of a name in Windows.
+fn bad_name(c: char) -> bool {
+    matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+}
+
+fn base(path: &str) -> String {
+    Path::new(path).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string())
+}
+
+fn taken(dir: &str) -> Vec<String> {
+    std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()
+}
+
+fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if src.is_dir() {
+        std::fs::create_dir_all(dst)?;
+        for e in std::fs::read_dir(src)? {
+            let e = e?;
+            copy_tree(&e.path(), &dst.join(e.file_name()))?;
+        }
+        Ok(())
+    } else {
+        std::fs::copy(src, dst).map(|_| ())
+    }
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    norm(a) == norm(b)
+}
+
+/// Make a folder in `dir`; the name is made unique when it is taken already.
+pub fn make_dir(dir: &str, name: &str) -> std::result::Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().any(bad_name) {
+        return Err(smooth_core::i18n::tr("That is not a name for a folder").into());
+    }
+    let name = smooth_core::files::unique_name(name, "", &taken(dir));
+    let path = smooth_core::files::join(dir, &name);
+    std::fs::create_dir(&path).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+/// Rename one thing, keeping it in its folder.
+pub fn rename(path: &str, new_name: &str) -> std::result::Result<String, String> {
+    let new_name = new_name.trim();
+    if new_name.is_empty() || new_name.chars().any(bad_name) {
+        return Err(smooth_core::i18n::tr("That is not a name for a file").into());
+    }
+    let old = Path::new(path);
+    let Some(dir) = old.parent() else { return Err(smooth_core::i18n::tr("That did not work").into()) };
+    let to = dir.join(new_name);
+    if old.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(new_name)) {
+        return Ok(path.into());
+    }
+    if to.exists() {
+        return Err(smooth_core::i18n::tr("Something with that name is already there").into());
+    }
+    std::fs::rename(old, &to).map_err(|e| e.to_string())?;
+    Ok(to.to_string_lossy().into_owned())
+}
+
+fn transfer(paths: &[String], dest: &str, cut: bool) -> std::result::Result<(), String> {
+    let dest_dir = Path::new(dest);
+    if !dest_dir.is_dir() {
+        return Err(smooth_core::i18n::tr("That folder is no longer there").into());
+    }
+    for p in paths {
+        let src = Path::new(p);
+        if !src.exists() {
+            return Err(format!("{}: {}", base(p), smooth_core::i18n::tr("It is no longer there")));
+        }
+        if src.is_dir() && dest_dir.starts_with(src) {
+            continue;
+        }
+        let name = if cut && !same_dir(src.parent().unwrap_or(Path::new("")), dest_dir) && !dest_dir.join(base(p)).exists() {
+            base(p)
+        } else {
+            let mut list = taken(dest);
+            if cut && same_dir(src.parent().unwrap_or(Path::new("")), dest_dir) {
+                // Moving a thing onto its own folder changes nothing.
+                continue;
+            }
+            let old = base(p);
+            let (stem, ext) = match old.rsplit_once('.') {
+                Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
+                _ => (old.clone(), String::new()),
+            };
+            list.push(old);
+            smooth_core::files::unique_name(&stem, &ext, &list)
+        };
+        let to = dest_dir.join(&name);
+        if cut {
+            if std::fs::rename(src, &to).is_err() {
+                // Another drive: copy, then take the original away.
+                copy_tree(src, &to).map_err(|e| format!("{name}: {e}"))?;
+                if src.is_dir() {
+                    std::fs::remove_dir_all(src).map_err(|e| format!("{name}: {e}"))?;
+                } else {
+                    std::fs::remove_file(src).map_err(|e| format!("{name}: {e}"))?;
+                }
+            }
+        } else {
+            copy_tree(src, &to).map_err(|e| format!("{name}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Copy things into a folder; a name that is used already gets a number.
+pub fn copy_into(paths: &[String], dest: &str) -> std::result::Result<(), String> {
+    transfer(paths, dest, false)
+}
+/// Move things into a folder; a name that is used already gets a number.
+pub fn move_into(paths: &[String], dest: &str) -> std::result::Result<(), String> {
+    transfer(paths, dest, true)
+}
+
+/// Put things into the Recycle Bin, or remove them for good. Folders go with everything in them.
+pub fn delete(paths: &[String], permanent: bool) -> std::result::Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    if !permanent {
+        let list: Vec<String> = paths.iter().filter(|p| Path::new(p).exists()).cloned().collect();
+        if list.is_empty() {
+            return Ok(());
+        }
+        // SHFileOperationW wants a thread of its own with a single-threaded apartment.
+        let r = std::thread::Builder::new()
+            .name("recycle".into())
+            .stack_size(512 * 1024)
+            .spawn(move || unsafe {
+                use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                let mut from: Vec<u16> = vec![];
+                for p in &list {
+                    from.extend(p.encode_utf16());
+                    from.push(0);
+                }
+                from.push(0);
+                let mut op = SHFILEOPSTRUCTW {
+                    wFunc: FO_DELETE,
+                    pFrom: windows::core::PCWSTR(from.as_ptr()),
+                    fFlags: (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_NOERRORUI.0 | FOF_SILENT.0) as u16,
+                    ..Default::default()
+                };
+                let code = SHFileOperationW(&mut op);
+                let aborted = op.fAnyOperationsAborted.as_bool();
+                CoUninitialize();
+                if code == 0 && !aborted {
+                    Ok(())
+                } else {
+                    Err(code)
+                }
+            })
+            .map_err(|e| e.to_string())?
+            .join();
+        return match r {
+            Ok(Ok(())) => Ok(()),
+            _ => Err(smooth_core::i18n::tr("Windows did not allow it").into()),
+        };
+    }
+    for p in paths {
+        let path = Path::new(p);
+        if path.is_dir() {
+            std::fs::remove_dir_all(path).map_err(|e| format!("{}: {e}", base(p)))?;
+        } else if path.exists() {
+            std::fs::remove_file(path).map_err(|e| format!("{}: {e}", base(p)))?;
+        }
+    }
+    Ok(())
+}
+
+/// What Windows says about itself, for the settings.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct About {
+    pub windows: String,
+    pub edition: String,
+    pub version: String,
+    pub build: String,
+    pub computer: String,
+    pub cpu: String,
+    pub ram_total_mb: u64,
+    pub ram_free_mb: u64,
+}
+
+pub fn about() -> About {
+    use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let key = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+    let mut m = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        dwMemoryLoad: 0,
+        ullTotalPhys: 0,
+        ullAvailPhys: 0,
+        ullTotalPageFile: 0,
+        ullAvailPageFile: 0,
+        ullTotalVirtual: 0,
+        ullAvailVirtual: 0,
+        ullAvailExtendedVirtual: 0,
+    };
+    unsafe {
+        let _ = GlobalMemoryStatusEx(&mut m);
+    }
+    let mut windows = reg_text(HKEY_LOCAL_MACHINE, key, "ProductName").unwrap_or_default();
+    let edition = reg_text(HKEY_LOCAL_MACHINE, key, "EditionID").unwrap_or_default();
+    // Windows 11 still calls itself "Windows 10" in this value.
+    if crate::util::win11() && windows.starts_with("Windows 10") {
+        windows = windows.replacen("Windows 10", "Windows 11", 1);
+    }
+    let build = reg_text(HKEY_LOCAL_MACHINE, key, "CurrentBuildNumber").unwrap_or_default();
+    let ubr = crate::util::reg_u32(HKEY_LOCAL_MACHINE, key, "UBR").unwrap_or(0);
+    About {
+        windows,
+        edition,
+        version: reg_text(HKEY_LOCAL_MACHINE, key, "DisplayVersion").unwrap_or_default(),
+        build: if build.is_empty() { String::new() } else { format!("{build}.{ubr}") },
+        computer: std::env::var("COMPUTERNAME").unwrap_or_default(),
+        cpu: reg_text(HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString").unwrap_or_default().trim().to_string(),
+        ram_total_mb: m.ullTotalPhys / (1024 * 1024),
+        ram_free_mb: m.ullAvailPhys / (1024 * 1024),
+    }
+}

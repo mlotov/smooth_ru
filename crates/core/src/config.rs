@@ -64,6 +64,10 @@ choice!(
     Hide { Never, Covered, Always }
 );
 choice!(
+    /// Peek behaviour of the bar: always full, auto-hide to the pill, or pill only until the pointer returns.
+    PeekMode { Normal, Auto, Peek }
+);
+choice!(
     /// Which screens tell about something new: all with a bar, the main one, or the one that is worked on.
     TellOn { All, Main, Used }
 );
@@ -333,6 +337,15 @@ pub struct Config {
     pub feeds: Feeds,
     pub ai: Ai,
     pub tools: Tools,
+    pub files: FilesCfg,
+}
+
+/// The file panel.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FilesCfg {
+    /// Folders in the quick access list, full paths.
+    pub pins: Vec<String>,
 }
 
 /// Something of Windows another program can stand in for.
@@ -1386,6 +1399,7 @@ impl Config {
             feeds: section(&t, "feeds"),
             ai: section(&t, "ai"),
             tools: section(&t, "tools"),
+            files: section(&t, "files"),
         };
         // Up to 0.6 there was one row, and at its end the button for the desktop went to the corner by itself.
         if t.get("bar").is_some_and(|b| b.get("right").is_none()) && c.bar.order.last() == Some(&Island::ShowDesktop) {

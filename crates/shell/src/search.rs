@@ -83,10 +83,10 @@ pub fn place(st: &State, id: &str) -> Option<(char, &'static str, Act)> {
 }
 fn app_place(id: &str, a: Option<&App>) -> Option<(char, &'static str, Act)> {
     let act = match a {
-        // A pinned program goes by its path.
-        None if id.contains(":\\") => Act::Reveal(id.into()),
-        Some(a) if a.target.contains(":\\") => Act::Reveal(a.target.clone()),
-        Some(a) if !a.place.is_empty() => Act::Url(a.place.clone()),
+        // A pinned program goes by its path: its folder opens in Smooth.
+        None if id.contains(":\\") => smooth_core::files::parent(id).map_or(Act::Reveal(id.into()), Act::Browse),
+        Some(a) if a.target.contains(":\\") => smooth_core::files::parent(&a.target).map_or(Act::Reveal(a.target.clone()), Act::Browse),
+        Some(a) if !a.place.is_empty() => Act::Browse(a.place.clone()),
         _ => return None,
     };
     Some((g::FOLDER, tr("Open file location"), act))
@@ -129,9 +129,30 @@ pub fn pins_changed(st: &mut State) {
 }
 pub fn file_hit(f: &smooth_platform::files::Hit) -> Hit {
     let dir = std::path::Path::new(&f.path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-    let mut h = hit(&f.name, &dir, IconRef::File(f.path.clone()), if f.folder { tr("Folder") } else { tr("File") }, Act::Url(f.path.clone()), 60);
-    h.more = vec![(g::FOLDER, tr("Show in folder"), Act::Reveal(f.path.clone())), (g::COPY, tr("Copy the path"), Act::Copy(f.path.clone()))];
+    let act = if f.folder { Act::Browse(f.path.clone()) } else { Act::Url(f.path.clone()) };
+    let mut h = hit(&f.name, &dir, IconRef::File(f.path.clone()), if f.folder { tr("Folder") } else { tr("File") }, act, 60);
+    let show = match smooth_core::files::parent(&f.path) {
+        Some(parent) if !f.folder => Act::Browse(parent),
+        _ => Act::Browse(f.path.clone()),
+    };
+    h.more = vec![(g::FOLDER, tr("Show in folder"), show), (g::COPY, tr("Copy the path"), Act::Copy(f.path.clone()))];
     h
+}
+
+/// Which pages of Windows have a place in Smooth of their own.
+fn ours(page: &str) -> Option<SysPage> {
+    Some(match page {
+        "Sound" | "Mouse" | "Keyboard" | "Bluetooth and devices" => SysPage::Devices,
+        "Wi-Fi" | "Network and internet" => SysPage::Network,
+        "Wallpaper" | "Colours" => SysPage::Personalisation,
+        "Installed apps" | "Default apps" | "Startup apps" => SysPage::Apps,
+        "Power and sleep" | "Display" | "Storage" | "About this PC" => SysPage::System,
+        "Language and region" | "Date and time" => SysPage::Language,
+        "Accounts" => SysPage::Accounts,
+        "Privacy and security" => SysPage::Privacy,
+        "Taskbar" => SysPage::Explorer,
+        _ => return None,
+    })
 }
 
 /// Everything that can be answered at once. Files arrive later, from `file_hit`.
@@ -174,8 +195,11 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
             v.push(app_hit(st, a, s + known + habit(&a.id)));
         }
     }
-    let commands: [(&'static str, char, Act); 18] = [
+    let commands: [(&'static str, char, Act); 21] = [
         ("Settings", g::SETTINGS, Act::Open(What::Settings(Page::General))),
+        ("Windows settings", g::SETTINGS, Act::Open(What::System(SysPage::Home))),
+        ("Files", g::FOLDER, Act::Open(What::Files)),
+        ("Control Panel", g::SETTINGS, Act::Open(What::System(SysPage::Control))),
         ("Lock", g::LOCK, Act::Session(Session::Lock)),
         ("Sleep", g::MOON, Act::Session(Session::Sleep)),
         ("Hibernate", g::HIBERNATE, Act::Session(Session::Hibernate)),
@@ -220,8 +244,14 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         if tool && st.apps.iter().any(|a| a.target.rsplit('\\').next().is_some_and(|f| f.eq_ignore_ascii_case(url))) {
             continue;
         }
-        let (sub, kind, to) = if tool { (*url, tr("App"), smooth_platform::util::system(url)) } else { (tr("Windows settings"), tr("Settings"), url.to_string()) };
-        v.push(hit(tr(name), sub, IconRef::Glyph(*glyph), kind, Act::Url(to), s - 45 + habit(url)));
+        let (sub, kind, act) = if tool {
+            (*url, tr("App"), Act::Url(smooth_platform::util::system(url)))
+        } else if let Some(p) = ours(name) {
+            (tr("Windows settings"), tr("Settings"), Act::Open(What::System(p)))
+        } else {
+            (tr("Windows settings"), tr("Settings"), Act::Url(url.to_string()))
+        };
+        v.push(hit(tr(name), sub, IconRef::Glyph(*glyph), kind, act, s - 45 + habit(url)));
     }
     for w in &st.wins {
         if q.chars().count() >= 3 {

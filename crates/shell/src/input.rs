@@ -116,6 +116,7 @@ pub const RESTS: Duration = Duration::from_secs(4);
 
 /// Pointer travel that turns a click into a drag.
 const APP_DRAG: f32 = 5.0;
+const FILE_DRAG: f32 = 5.0;
 /// How long an app rests on another one before the folder of the two shows.
 const GROUP_DELAY: u64 = 220;
 const ISLAND_DRAG: f32 = 9.0;
@@ -229,6 +230,18 @@ impl App {
                     return;
                 }
                 match (slot, drag.clone()) {
+                    (_, Some(key)) if far > FILE_DRAG && key.starts_with("file:") => {
+                        let path = key["file:".len()..].to_string();
+                        let (place, slot) = (*place, *slot);
+                        self.hide_tip();
+                        self.squeeze(n, slot, false);
+                        self.feel(n, slot, place, None);
+                        self.grab = Grab::None;
+                        self.point(n, None);
+                        if !self.run.hands_off {
+                            let _ = crate::take::start(&self.link, crate::take::Load::Files(vec![path]));
+                        }
+                    }
                     (Slot::Bar(Island::Apps), Some(key)) if far > APP_DRAG && !self.st.cfg.bar.locked => {
                         let place = *place;
                         self.hide_tip();
@@ -960,6 +973,30 @@ impl App {
             Slide::Shadows => self.set(|c| c.look.shadows = (v * 20.0).round() * 5.0),
             Slide::Corners => self.set(|c| c.look.corners = (v * 20.0).round() * 5.0),
             Slide::IconSize => self.set(|c| c.bar.icon_size = (Bar::ICON_SIZE_MIN + (Bar::ICON_SIZE_MAX - Bar::ICON_SIZE_MIN) * v).round()),
+            Slide::MouseSpeed => {
+                let speed = (1.0 + 19.0 * v).round().clamp(1.0, 20.0) as u32;
+                smooth_platform::system::set_mouse_speed(speed);
+                self.st.winset.mouse_speed = speed;
+                self.dirty |= topic::VIEW;
+            }
+            Slide::DoubleClick => {
+                let ms = (200.0 + 700.0 * v).round().clamp(200.0, 900.0) as u32;
+                smooth_platform::system::set_double_click(ms);
+                self.st.winset.double_click = ms;
+                self.dirty |= topic::VIEW;
+            }
+            Slide::RepeatDelay => {
+                let d = (3.0 * v).round().clamp(0.0, 3.0) as u32;
+                smooth_platform::system::set_repeat_delay(d);
+                self.st.winset.repeat_delay = d;
+                self.dirty |= topic::VIEW;
+            }
+            Slide::RepeatSpeed => {
+                let s = (31.0 * v).round().clamp(0.0, 31.0) as u32;
+                smooth_platform::system::set_repeat_speed(s);
+                self.st.winset.repeat_speed = s;
+                self.dirty |= topic::VIEW;
+            }
         }
     }
     fn slide_end(&mut self, s: &Slide) {
@@ -1265,6 +1302,8 @@ impl App {
             What::Start => Some(Field::Search),
             What::Clips => Some(Field::Clips),
             What::Settings(_) => Some(Field::Find),
+            What::Files if self.st.files.editing.is_none() => Some(Field::FileSearch),
+            What::System(SysPage::Home | SysPage::Apps) => Some(Field::SysSearch),
             _ => None,
         }
     }
@@ -1418,6 +1457,7 @@ impl App {
             Field::Town => self.later(Tick::Towns, 350),
             Field::Filter => self.filter_switcher(),
             Field::Clips => self.first_clip(),
+            Field::FileSearch | Field::SysSearch => self.dirty |= topic::VIEW,
             _ => {}
         }
     }
@@ -1458,11 +1498,12 @@ impl App {
             VK_ESCAPE if self.st.peek && self.panel() == Some(&What::Clips) => return self.peek(),
             VK_ESCAPE => {
                 match self.st.field {
-                    Some(f) if !self.st.draft(f).is_empty() && matches!(f, Field::Search | Field::Filter | Field::Clips | Field::Find) => {
+                    Some(f) if !self.st.draft(f).is_empty() && matches!(f, Field::Search | Field::Filter | Field::Clips | Field::Find | Field::FileSearch | Field::SysSearch) => {
                         self.st.drafts.insert(f, TextBox::default());
                         self.dirty |= topic::EDIT;
                         self.edited(f);
                     }
+                    Some(Field::FileName) => self.act(Act::FileCancel, self.keyboard()),
                     Some(Field::WifiPassword) => {
                         self.set_field(None);
                         self.forget_password();

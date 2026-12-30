@@ -104,6 +104,12 @@ pub enum Msg {
     /// The last files of the app whose menu was opened.
     Documents(u64, Vec<String>),
     Files(String, Vec<os::files::Hit>),
+    /// What is in a folder, or why it cannot be read.
+    Dir(String, Result<Vec<smooth_core::files::Item>, String>),
+    /// The usual folders of Windows and its drives.
+    Places(Vec<(String, String)>, Vec<os::files::Drive>),
+    /// A change to files has ended.
+    FsDone(Result<(), String>),
     Weather(u64, Option<Weather>),
     Towns(u64, Vec<Town>),
     /// Latitude and longitude of this computer, if Windows tells.
@@ -847,6 +853,45 @@ pub fn load_settings(link: &Link) {
     });
 }
 
+/// A change to files, done on a worker thread.
+pub enum FsOp {
+    MakeDir { dir: String, name: String },
+    Rename { path: String, name: String },
+    Copy { paths: Vec<String>, dest: String },
+    Move { paths: Vec<String>, dest: String },
+    Delete { paths: Vec<String> },
+}
+
+/// What is in a folder; hidden ones included.
+pub fn list_dir(link: &Link, path: String) {
+    let link = link.clone();
+    thread("files", move || {
+        let r = os::files::list(&path).map_err(|e| e.to_string());
+        link.send(Msg::Dir(path, r));
+    });
+}
+/// The usual folders of Windows and its drives; cheap enough to ask again on every open.
+pub fn places(link: &Link) {
+    let link = link.clone();
+    thread("places", move || {
+        let names = ["home", "desktop", "documents", "downloads", "pictures", "music", "videos"];
+        let list: Vec<(String, String)> = names.iter().filter_map(|n| Some((n.to_string(), os::files::known(n)?))).collect();
+        link.send(Msg::Places(list, os::files::drives()));
+    });
+}
+pub fn fs(link: &Link, op: FsOp) {
+    let link = link.clone();
+    thread("files", move || {
+        let r = match op {
+            FsOp::MakeDir { dir, name } => os::files::make_dir(&dir, &name).map(|_| ()),
+            FsOp::Rename { path, name } => os::files::rename(&path, &name).map(|_| ()),
+            FsOp::Copy { paths, dest } => os::files::copy_into(&paths, &dest),
+            FsOp::Move { paths, dest } => os::files::move_into(&paths, &dest),
+            FsOp::Delete { paths } => os::files::delete(&paths, false),
+        };
+        link.send(Msg::FsDone(r));
+    });
+}
 #[cfg(test)]
 mod tests {
     use super::*;

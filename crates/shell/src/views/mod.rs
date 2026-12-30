@@ -1,6 +1,7 @@
 //! What each piece of glass shows. Views only read the state; clicking returns an `Act`.
 pub mod bar;
 pub mod clips;
+pub mod files;
 pub mod home;
 pub mod marks;
 pub mod menu;
@@ -9,6 +10,7 @@ pub mod quick;
 pub mod settings;
 pub mod start;
 pub mod switcher;
+pub mod system;
 pub mod update;
 pub mod welcome;
 pub mod widgets;
@@ -73,6 +75,8 @@ pub fn title(st: &State, w: &What) -> String {
         What::Windows(id) => st.app_name(id),
         What::Carried(w) => st.wins.iter().find(|x| x.hwnd == *w).map_or(String::new(), |x| x.title.clone()),
         What::Settings(_) => tr("Settings").into(),
+        What::Files => tr("Files").into(),
+        What::System(p) => format!("{}: {}", tr("Windows settings"), system::title(*p)),
         What::Welcome(_) => smooth_core::APP.into(),
         What::Switcher => tr("Switch windows").into(),
         What::Menu(Menu::Uninstall(id)) => menu::question(st, id),
@@ -127,6 +131,8 @@ pub fn topics(w: &What) -> u32 {
         What::Tip(_) => 0,
         What::Note => NOTES | ICONS,
         What::Settings(_) | What::Welcome(_) => VIEW | EDIT | ICONS | UPDATE | PLAYERS,
+        What::Files => VIEW | EDIT | ICONS | APPS,
+        What::System(_) => VIEW | EDIT | ICONS | APPS | NET | POWER | SOUND | CLOCK | KEYBOARD,
     }
 }
 
@@ -193,6 +199,8 @@ pub fn key(st: &State, w: &What, monitor: isize) -> Key {
         What::Update => (format!("update{:?}", std::mem::discriminant(&st.update.stage)), String::new()),
         What::Settings(_) if settings::finding(st) => ("settings".into(), "find".into()),
         What::Settings(p) => ("settings".into(), format!("{p:?}")),
+        What::Files => ("files".into(), format!("{:?}{}{}{}", st.files.sort, st.files.asc, st.files.grid, st.files.path)),
+        What::System(p) => ("system".into(), format!("{p:?}")),
         What::Tip(_) => ("tip".into(), String::new()),
         w => (format!("{w:?}"), String::new()),
     };
@@ -220,6 +228,8 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
         What::Note => note::size(st, sh),
         What::Tip(t) => (sh.measure(t, 12.5, 400, None).0.min(640.0).ceil() + 22.0 + if swatch(t).is_some() { 22.0 } else { 0.0 }, 30.0),
         What::Settings(_) => (settings::W.min(ctx.w - 24.0), settings::H.min(ctx.h - 90.0)),
+        What::Files => (files::W.min(ctx.w - 24.0), files::H.min(ctx.h - 90.0)),
+        What::System(_) => (system::W.min(ctx.w - 24.0), system::H.min(ctx.h - 90.0)),
         What::Welcome(_) => welcome::SIZE,
     }
 }
@@ -272,6 +282,8 @@ pub fn draw(ui: &mut Ui, w: &What) {
             ui.center(t, a.inset(6.0, 0.0), 12.5, 400, ui.c.text)
         }
         What::Settings(p) => settings::draw(ui, *p),
+        What::Files => files::draw(ui),
+        What::System(p) => system::draw(ui, *p),
         What::Welcome(n) => welcome::draw(ui, *n),
     }
 }
@@ -287,6 +299,8 @@ pub fn body(ui: &mut Ui, w: &What) {
         What::Clips => clips::body(ui),
         What::Quick(q) => quick::body(ui, *q),
         What::Settings(p) => settings::body(ui, *p),
+        What::Files => files::body(ui),
+        What::System(p) => system::body(ui, *p),
         What::Update => update::body(ui),
         What::Menu(m) => menu::body(ui, m),
         What::Widget(_) | What::Weather | What::Windows(_) => widgets::body(ui, w),
